@@ -20,6 +20,14 @@
 
 **AntiBluff Desktop App** brings continuous, real-time supply-chain security to developer workstations with a native GPUI desktop interface, embedded [AntiBluff Engine](https://github.com/AntiBluff/antibluff-engine), pre-install CLI shims, browser extension guard, and automatic GitHub release updates.
 
+<p align="center">
+  <a href="assets/demo.mp4">
+    <img src="assets/demo.gif" alt="AntiBluff Desktop App Demo" width="100%" />
+  </a>
+  <br />
+  <sub><em>Click the preview above to view the full-resolution demo (<a href="assets/demo.mp4">assets/demo.mp4</a>).</em></sub>
+</p>
+
 ## Key Capabilities
 
 - **13-Ecosystem Workstation Discovery:** Automatically inventories `npm`, `PyPI`, `Homebrew`, `VS Code`, `Cursor`, `Browser Extensions`, `Obsidian`, `Oh My Zsh`, `ComfyUI`, `Figma`, `Insomnia`, `Neovim`, and `Raycast`.
