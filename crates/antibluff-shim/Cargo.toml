@@ -1,0 +1,17 @@
+[package]
+name = "antibluff-shim"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "antibluff-shim"
+path = "src/main.rs"
+
+[dependencies]
+antibluff-ipc = { path = "../antibluff-ipc" }
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true

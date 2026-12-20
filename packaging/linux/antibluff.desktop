@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=AntiBluff
+Comment=Workstation Supply-Chain Security Shield
+Exec=antibluff-app
+Icon=antibluff
+Terminal=false
+Categories=Utility;Security;Development;
+StartupWMClass=antibluff-app

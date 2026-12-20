@@ -1,0 +1,33 @@
+[package]
+name = "antibluff-local"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "The antibluff detection pipeline embedded in the desktop app: local scan jobs, progress events, and the on-disk result cache"
+
+[dependencies]
+antibluff-ipc = { path = "../antibluff-ipc" }
+antibluff-core = { path = "../../../antibluff/crates/antibluff-core" }
+antibluff-fetch = { path = "../../../antibluff/crates/antibluff-fetch" }
+antibluff-cve = { path = "../../../antibluff/crates/antibluff-cve" }
+antibluff-static = { path = "../../../antibluff/crates/antibluff-static" }
+antibluff-binary = { path = "../../../antibluff/crates/antibluff-binary" }
+antibluff-llm = { path = "../../../antibluff/crates/antibluff-llm" }
+antibluff-skills = { path = "../../../antibluff/crates/antibluff-skills" }
+antibluff-engine = { path = "../../../antibluff/crates/antibluff-engine" }
+
+anyhow.workspace = true
+chrono.workspace = true
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

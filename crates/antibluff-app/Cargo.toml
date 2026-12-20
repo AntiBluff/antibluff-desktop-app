@@ -1,0 +1,49 @@
+[package]
+name = "antibluff-app"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "antibluff-app"
+path = "src/main.rs"
+
+[dependencies]
+antibluff-ipc = { path = "../antibluff-ipc" }
+antibluff-local = { path = "../antibluff-local" }
+# The embedded engine's prompt catalogs: the Prompt Manager shows the calibrated
+# defaults straight from the engine that sends them.
+antibluff-llm = { path = "../../../antibluff/crates/antibluff-llm" }
+# The detection-skills loader: the Settings card reads the folder the engine
+# consults, so what the card shows is exactly what the next scan sees.
+antibluff-skills = { path = "../../../antibluff/crates/antibluff-skills" }
+gpui-kit = "0.9"
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+dirs.workspace = true
+walkdir.workspace = true
+zip.workspace = true
+sha2.workspace = true
+hex.workspace = true
+notify.workspace = true
+reqwest.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+tray-icon.workspace = true
+muda.workspace = true
+open.workspace = true
+rusqlite = { version = "0.37", features = ["bundled"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# `tray-icon` requires a running GTK event loop on Linux; GPUI uses calloop
+# (X11/Wayland) on the main thread, so the tray runs on a dedicated GTK thread.
+gtk = "0.18"
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

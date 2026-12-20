@@ -1,0 +1,13 @@
+/target
+/scan-review
+/dist
+AntiBluff.app/
+.env
+*.sarif
+*.p12
+*.p8
+*.cer
+*.pem
+*.mobileprovision
+.cursor/
+.DS_Store

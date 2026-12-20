@@ -1,0 +1,300 @@
+name: Release AntiBluff Desktop App
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "README.md"
+      - "docs/**"
+      - ".gitignore"
+  repository_dispatch:
+    types: [engine-updated]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Explicit semver tag (e.g. v0.2.0). Leave empty to auto-increment."
+        required: false
+        default: ""
+      engine_ref:
+        description: "antibluff-engine branch or tag to bundle (default: main)"
+        required: false
+        default: "main"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-desktop-app
+  cancel-in-progress: false
+
+jobs:
+  compute-tag:
+    runs-on: ubuntu-24.04
+    outputs:
+      should_release: ${{ steps.tag.outputs.should_release }}
+      tag: ${{ steps.tag.outputs.tag }}
+      version: ${{ steps.tag.outputs.version }}
+      engine_ref: ${{ steps.tag.outputs.engine_ref }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Compute next semantic version tag
+        id: tag
+        shell: bash
+        run: |
+          MSG="$(git log -1 --pretty=%B)"
+          if [[ "$MSG" == *"[skip release]"* ]] && [[ "${{ github.event_name }}" == "push" ]]; then
+            echo "should_release=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          ENGINE_REF="${{ github.event.client_payload.engine_tag }}"
+          if [[ -z "$ENGINE_REF" ]]; then
+            ENGINE_REF="${{ github.event.inputs.engine_ref }}"
+          fi
+          if [[ -z "$ENGINE_REF" ]]; then
+            ENGINE_REF="main"
+          fi
+
+          MANUAL="${{ github.event.inputs.version }}"
+          if [[ -n "$MANUAL" ]]; then
+            NEXT="${MANUAL#v}"
+          else
+            LATEST="$(git tag -l 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | head -n1)"
+            if [[ -z "$LATEST" ]]; then
+              NEXT="0.1.0"
+            else
+              CLEAN="${LATEST#v}"
+              IFS='.' read -r MAJOR MINOR PATCH <<< "$CLEAN"
+              if [[ "$MSG" == *"[major]"* ]] || [[ "$MSG" == *"BREAKING CHANGE"* ]]; then
+                MAJOR=$((MAJOR + 1)); MINOR=0; PATCH=0
+              elif [[ "$MSG" == *"[minor]"* ]] || [[ "$MSG" == feat:* ]] || [[ "$MSG" == feat\(* ]]; then
+                MINOR=$((MINOR + 1)); PATCH=0
+              else
+                PATCH=$((PATCH + 1))
+              fi
+              NEXT="${MAJOR}.${MINOR}.${PATCH}"
+            fi
+          fi
+
+          echo "tag=v${NEXT}" >> "$GITHUB_OUTPUT"
+          echo "version=${NEXT}" >> "$GITHUB_OUTPUT"
+          echo "engine_ref=${ENGINE_REF}" >> "$GITHUB_OUTPUT"
+          echo "should_release=true" >> "$GITHUB_OUTPUT"
+
+  build-macos:
+    needs: compute-tag
+    if: needs.compute-tag.outputs.should_release == 'true'
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: antibluff_app
+      - uses: actions/checkout@v4
+        with:
+          repository: AntiBluff/antibluff-engine
+          ref: ${{ needs.compute-tag.outputs.engine_ref }}
+          path: antibluff
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: antibluff_app
+
+      - name: Import macOS signing certificate (when configured)
+        id: macos-sign
+        env:
+          MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+        run: |
+          if [[ -z "${MACOS_CERT_P12}" ]]; then
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          CERT_PATH="$RUNNER_TEMP/developer_id.p12"
+          KEYCHAIN_PATH="$RUNNER_TEMP/antibluff-signing.keychain-db"
+          KEYCHAIN_PASS="$(openssl rand -hex 24)"
+
+          echo -n "$MACOS_CERT_P12" | base64 --decode > "$CERT_PATH"
+          security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security import "$CERT_PATH" -P "$MACOS_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+          security list-keychain -d user -s "$KEYCHAIN_PATH" $(security list-keychains -d user | tr -d '"')
+
+          IDENTITY="$(security find-identity -v -p codesigning "$KEYCHAIN_PATH" | awk -F'"' '/Developer ID Application/{print $2; exit}')"
+          if [[ -z "$IDENTITY" ]]; then
+            echo "::error::Could not find a 'Developer ID Application' identity in MACOS_CERT_P12."
+            exit 1
+          fi
+          echo "identity=${IDENTITY}" >> "$GITHUB_OUTPUT"
+          echo "signed=true" >> "$GITHUB_OUTPUT"
+
+      - name: Build, test, sign, notarize & package macOS app
+        working-directory: antibluff_app
+        env:
+          APP_VERSION: ${{ needs.compute-tag.outputs.version }}
+          MACOS_SIGN_IDENTITY: ${{ steps.macos-sign.outputs.identity }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+        run: |
+          python3 -c "p='Cargo.toml'; s=open(p).read().replace('version = \"0.1.0\"', f'version = \"${APP_VERSION}\"', 1); open(p,'w').write(s)"
+          cargo test --workspace
+          cargo build --release
+          bash packaging/macos/bundle_app.sh
+
+          APP_PATH="AntiBluff.app"
+          if [[ "${{ steps.macos-sign.outputs.signed }}" == "true" && -n "${APPLE_ID}" && -n "${APPLE_TEAM_ID}" && -n "${APPLE_APP_PASSWORD}" ]]; then
+            echo "==> Submitting AntiBluff.app for Apple notarization..."
+            ditto -c -k --keepParent "$APP_PATH" "$RUNNER_TEMP/AntiBluff-notarize.zip"
+            xcrun notarytool submit "$RUNNER_TEMP/AntiBluff-notarize.zip" \
+              --apple-id "$APPLE_ID" \
+              --team-id "$APPLE_TEAM_ID" \
+              --password "$APPLE_APP_PASSWORD" \
+              --wait
+            xcrun stapler staple "$APP_PATH"
+            spctl --assess --type execute --verbose=4 "$APP_PATH"
+          fi
+
+          mkdir -p dist
+          ASSET="antibluff-app-${APP_VERSION}-aarch64-apple-darwin.zip"
+          ditto -c -k --keepParent "$APP_PATH" "dist/${ASSET}"
+          (cd dist && shasum -a 256 "${ASSET}" > "${ASSET}.sha256")
+
+      - name: Cleanup temporary signing keychain
+        if: always()
+        run: |
+          security delete-keychain "$RUNNER_TEMP/antibluff-signing.keychain-db" 2>/dev/null || true
+          rm -f "$RUNNER_TEMP/developer_id.p12" "$RUNNER_TEMP/AntiBluff-notarize.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: app-macos
+          path: |
+            antibluff_app/dist/*.zip
+            antibluff_app/dist/*.sha256
+
+  build-linux:
+    needs: compute-tag
+    if: needs.compute-tag.outputs.should_release == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: antibluff_app
+      - uses: actions/checkout@v4
+        with:
+          repository: AntiBluff/antibluff-engine
+          ref: ${{ needs.compute-tag.outputs.engine_ref }}
+          path: antibluff
+      - name: Install Linux GUI & tray dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            pkg-config zip libgtk-3-dev libayatana-appindicator3-dev libxdo-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev \
+            libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libwayland-dev libvulkan-dev libfontconfig1-dev libasound2-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: antibluff_app
+      - name: Build, test & package Linux app
+        working-directory: antibluff_app
+        env:
+          APP_VERSION: ${{ needs.compute-tag.outputs.version }}
+        run: |
+          python3 -c "p='Cargo.toml'; s=open(p).read().replace('version = \"0.1.0\"', f'version = \"${APP_VERSION}\"', 1); open(p,'w').write(s)"
+          cargo test --workspace
+          cargo build --release
+          mkdir -p dist/pkg
+          cp target/release/antibluff-app dist/pkg/
+          cp target/release/antibluff-shim dist/pkg/
+          cp assets/antibluff.png dist/pkg/
+          cp assets/logo.svg dist/pkg/
+          cp packaging/linux/antibluff.desktop dist/pkg/
+          ASSET="antibluff-app-${APP_VERSION}-x86_64-unknown-linux-gnu.zip"
+          (cd dist/pkg && zip -q "../${ASSET}" *)
+          (cd dist && sha256sum "${ASSET}" > "${ASSET}.sha256")
+      - uses: actions/upload-artifact@v4
+        with:
+          name: app-linux
+          path: |
+            antibluff_app/dist/*.zip
+            antibluff_app/dist/*.sha256
+
+  build-windows:
+    needs: compute-tag
+    if: needs.compute-tag.outputs.should_release == 'true'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: antibluff_app
+      - uses: actions/checkout@v4
+        with:
+          repository: AntiBluff/antibluff-engine
+          ref: ${{ needs.compute-tag.outputs.engine_ref }}
+          path: antibluff
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: antibluff_app
+      - name: Build, test & package Windows app
+        working-directory: antibluff_app
+        shell: pwsh
+        env:
+          APP_VERSION: ${{ needs.compute-tag.outputs.version }}
+        run: |
+          (Get-Content Cargo.toml) -replace 'version = "0\.1\.0"', "version = `"$env:APP_VERSION`"" | Set-Content Cargo.toml
+          cargo test --workspace
+          cargo build --release
+          New-Item -ItemType Directory -Force -Path dist/pkg | Out-Null
+          Copy-Item target\release\antibluff-app.exe dist\pkg\
+          Copy-Item target\release\antibluff-shim.exe dist\pkg\
+          Copy-Item assets\AppIcon.ico dist\pkg\
+          $Asset = "antibluff-app-$env:APP_VERSION-x86_64-pc-windows-msvc.zip"
+          Compress-Archive -Path "dist\pkg\*" -DestinationPath "dist\$Asset"
+          $Hash = (Get-FileHash "dist\$Asset" -Algorithm SHA256).Hash.ToLower()
+          "$Hash  $Asset" | Out-File -Encoding ascii "dist\$Asset.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: app-windows
+          path: |
+            antibluff_app/dist/*.zip
+            antibluff_app/dist/*.sha256
+
+  publish:
+    needs: [compute-tag, build-macos, build-linux, build-windows]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate combined SHA256SUMS.txt
+        working-directory: release-assets
+        run: sha256sum *.zip > SHA256SUMS.txt
+
+      - name: Create git tag & publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.compute-tag.outputs.tag }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          if ! git rev-parse "$TAG" >/dev/null 2>&1; then
+            git tag -a "$TAG" -m "Release $TAG"
+            git push origin "$TAG"
+          fi
+          gh release create "$TAG" release-assets/* \
+            --title "AntiBluff Desktop $TAG" \
+            --generate-notes

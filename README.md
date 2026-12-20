@@ -1,0 +1,72 @@
+<p align="center">
+  <img src="assets/logo.svg" alt="AntiBluff Logo" width="120" />
+</p>
+
+<h1 align="center">AntiBluff Desktop App</h1>
+
+<p align="center">
+  <strong>Native GPU-accelerated Rust workstation supply-chain firewall &amp; threat monitor powered by <a href="https://github.com/AntiBluff/antibluff-engine">AntiBluff Engine</a>.</strong>
+</p>
+
+<p align="center">
+  <a href="https://github.com/AntiBluff/antibluff-desktop-app/actions/workflows/ci.yml"><img src="https://github.com/AntiBluff/antibluff-desktop-app/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+  <a href="https://github.com/AntiBluff/antibluff-desktop-app/releases/latest"><img src="https://img.shields.io/github/v/release/AntiBluff/antibluff-desktop-app?color=00c853&label=release" alt="Latest Release" /></a>
+  <a href="https://github.com/AntiBluff/antibluff-engine"><img src="https://img.shields.io/badge/Engine-antibluff--engine-0f766e" alt="AntiBluff Engine" /></a>
+  <img src="https://img.shields.io/badge/platforms-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey" alt="Platforms" />
+  <img src="https://img.shields.io/badge/license-MIT-blue" alt="License" />
+</p>
+
+---
+
+**AntiBluff Desktop App** brings continuous, real-time supply-chain security to developer workstations with a native GPUI desktop interface, embedded [AntiBluff Engine](https://github.com/AntiBluff/antibluff-engine), pre-install CLI shims, browser extension guard, and automatic GitHub release updates.
+
+## Key Capabilities
+
+- **13-Ecosystem Workstation Discovery:** Automatically inventories `npm`, `PyPI`, `Homebrew`, `VS Code`, `Cursor`, `Browser Extensions`, `Obsidian`, `Oh My Zsh`, `ComfyUI`, `Figma`, `Insomnia`, `Neovim`, and `Raycast`.
+- **Pre-Install CLI Gate (`antibluff-shim`):** Intercepts `npm`, `yarn`, `pnpm`, `pip`, `uv`, and `brew` installs over local IPC and blocks malicious or suspicious packages before execution.
+- **Browser Extension Quarantine Guard:** Watches Chrome, Brave, Edge, and Arc extension folders in real time.
+- **Scheduled Daily Audits:** Native OS scheduler integration (`launchd`, `systemd`, Windows Task Scheduler).
+- **Usage, Cost & Audit Analytics:** SQLite WAL stores (`inventory.db`, `usage.db`) with daily activity charts, token/CPU tracking, and spend estimation.
+- **Automatic Self-Updates:** Polls [`AntiBluff/antibluff-desktop-app`](https://github.com/AntiBluff/antibluff-desktop-app) GitHub Releases, verifies `.sha256` sidecar checksums, extracts `antibluff-app` and `antibluff-shim`, and applies updates automatically.
+
+## Workspace Crates
+
+| Crate | Purpose |
+|---|---|
+| `antibluff-app` | Native GPUI desktop application, tray icon, discovery walkers, and auto-updater |
+| `antibluff-local` | Embedded `antibluff-engine` scan runner, progress events, and result cache |
+| `antibluff-shim` | Lightweight pre-install CLI interceptor binary |
+| `antibluff-ipc` | Shared IPC protocol, persisted config, and branding definitions |
+
+## Building from Source
+
+Clone both repositories as siblings (`antibluff` and `antibluff_app`):
+
+```bash
+git clone https://github.com/AntiBluff/antibluff-engine.git antibluff
+git clone https://github.com/AntiBluff/antibluff-desktop-app.git antibluff_app
+cd antibluff_app
+
+# Run workspace tests
+cargo test --workspace
+
+# Build optimized release binaries (antibluff-app + antibluff-shim)
+cargo build --release
+
+# macOS: package AntiBluff.app with native icon
+bash packaging/macos/bundle_app.sh
+```
+
+## Automated Cross-Platform Releases
+
+Every push to `main` (or `engine-updated` dispatch from `AntiBluff/antibluff-engine`) automatically increments the semantic version tag (`vX.Y.Z`) and publishes signed cross-platform archives:
+
+- **macOS (Apple Silicon):** `antibluff-app-<ver>-aarch64-apple-darwin.zip` (Developer ID signed, Apple notarized, stapled `AntiBluff.app` with native icon)
+- **Linux (x86_64):** `antibluff-app-<ver>-x86_64-unknown-linux-gnu.zip` (`antibluff-app`, `antibluff-shim`, icon, and `.desktop` entry)
+- **Windows (x86_64):** `antibluff-app-<ver>-x86_64-pc-windows-msvc.zip` (`antibluff-app.exe`, `antibluff-shim.exe`, and `AppIcon.ico`)
+
+All release archives include individual `.sha256` sidecars (used by the built-in auto-updater) plus a combined `SHA256SUMS.txt`.
+
+## License
+
+MIT
