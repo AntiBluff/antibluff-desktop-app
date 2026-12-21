@@ -11,6 +11,27 @@ lets the real install run. Its only internal workspace dependency is `antibluff-
 Five source files (`main.rs`, `targets.rs`, `staging.rs`, `ipc_client.rs`, `exec.rs`)
 with 4 unit tests (1 in `targets.rs`, 3 in `staging.rs`).
 
+## Architecture diagram
+
+```mermaid
+flowchart TD
+    Start["CLI invocation (npm / yarn / pnpm / pip / pip3 / uv / brew)"] --> Identify["main.rs: detect tool (ANTIBLUFF_SHIM_TOOL or argv0)"]
+    Identify --> Bypass{"ANTIBLUFF_BYPASS=1 or non-install subcommand?"}
+    Bypass -- Yes --> Real["exec.rs: spawn real tool on PATH (skip ~/.antibluff/bin)"]
+    Bypass -- No --> Targets["targets.rs: extract & normalize specs (npm: / pypi: / brew:)"]
+    Targets --> HasTargets{"Any targets extracted?"}
+    HasTargets -- No --> Real
+    HasTargets -- Yes --> Stage["staging.rs: download-only into temp dir (or brew cache)"]
+    Stage -.->|"staging failure: fallback to raw spec"| IPC
+    Stage --> IPC["ipc_client.rs: PreInstallScan over TCP 127.0.0.1:47921"]
+    IPC --> App["antibluff-app: ipc_server"]
+    App -->|"Progress frames -> stderr"| IPC
+    App -->|"Decision frame"| Cleanup["Delete temp staging dir unconditionally"]
+    Cleanup --> Decide{"allow_installation == true?"}
+    Decide -- Yes --> Real
+    Decide -- "No or connection error (fail-closed)" --> Deny["Print findings (up to 8) & exit 1"]
+```
+
 ## Interception flow
 
 1. **Identify the tool** from `ANTIBLUFF_SHIM_TOOL` or `argv0`'s basename (stripping

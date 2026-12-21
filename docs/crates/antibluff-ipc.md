@@ -7,6 +7,45 @@ persisted on-disk models, the model-price catalog, and safe marks — so `antibl
 persistence formats. No code here performs network calls or scans; it defines what the
 other crates exchange.
 
+## Architecture diagram
+
+```mermaid
+flowchart LR
+    subgraph IPC["antibluff-ipc (leaf shared contract crate)"]
+        direction TB
+        Brand["branding (APP_NAME, slug, legacy migration lists)"]
+        Paths["paths (~/.antibluff, 127.0.0.1:47921, migration)"]
+        Scan["scan (ScanOptionsDto, FindingDto, ScanReportDto, usage)"]
+        Wire["ipc (IpcRequest / IpcResponseFrame JSON frames)"]
+        Cfg["config (AppPersistedConfig, Jev / LLM / Prompt / Skill)"]
+        Pers["persisted (PersistedRuntime, sessions, UI layout)"]
+        Disc["discovered (DiscoveredItem, 13 DiscoveredKind variants)"]
+        Marks["safe_marks (sha256 marks, verdict_allows, reconcile)"]
+        Prices["prices (PriceSource precedence, catalog, live snapshot)"]
+    end
+
+    subgraph Consumers["Workspace Consumers"]
+        App["antibluff-app"]
+        Local["antibluff-local"]
+        Shim["antibluff-shim"]
+    end
+
+    subgraph Disk["On-Disk Contract (~/.antibluff/)"]
+        CfgFile["config.json"]
+        StFile["state.json"]
+        MarksFile["safe_marks.json"]
+        Dirs["bin/ · quarantine/ · skills/"]
+    end
+
+    IPC --> App
+    IPC --> Local
+    IPC --> Shim
+    Cfg -.-> CfgFile
+    Pers -.-> StFile
+    Marks -.-> MarksFile
+    Paths -.-> Dirs
+```
+
 ## Modules
 
 | Module | Owns |

@@ -41,6 +41,84 @@ and on Linux `gtk` (`0.18`) for the dedicated tray event loop.
    closes), start the app-level 250 ms foreground poll loop (`app_lifecycle.rs`), and
    open the main window at 75% of the primary display (1280×840 fallback, 960×640 min).
 
+## Architecture diagram
+
+```mermaid
+flowchart TB
+    Main["main.rs (migrate legacy dir, --scheduled-audit, single-instance handoff)"]
+    Main --> Shell["app_lifecycle::AppShell (GPUI global, 250ms foreground poll)"]
+    Main --> Engine["antibluff-local (install_runner)"]
+
+    subgraph StateHub["State Hub"]
+        State["SharedAppState (Arc<Mutex<RuntimeAppState>>)"]
+    end
+
+    Shell --> State
+
+    subgraph UI["GPUI Views"]
+        Win["AntiBluffMainWindow (250ms stamp-gated poll)"]
+        Home["Home (posture dashboard)"]
+        Inv["Inventory (13 ecosystems, paged table)"]
+        Set["Settings (Usage · Protection · Models · Prompts · Skills)"]
+        Find["finding_window (excerpt, editor, safe mark)"]
+        Tray["tray_and_dock (macOS objc / Linux GTK / Windows tray)"]
+    end
+
+    Shell --> Win
+    Shell --> Tray
+    Win --> Home
+    Win --> Inv
+    Win --> Set
+    Inv --> Find
+    Win --> State
+
+    subgraph Services["Background Services"]
+        Disc["discovery (13 sources, generation-guarded)"]
+        Scan["scan_runtime (SessionClaim, queue, resume)"]
+        IPC["ipc_server (127.0.0.1:47921)"]
+        Ext["ext_watcher (notify Create + quarantine)"]
+        Audit["audit_schedule (launchd / systemd / schtasks)"]
+        Upd["update_check (GitHub poll + Unix swap)"]
+        Price["price_feed (24h model prices)"]
+        ShimInst["shim_installer (~/.antibluff/bin + RC PATH)"]
+        OpenF["open_finding (resolve + editor launch)"]
+    end
+
+    Main --> IPC
+    Main --> Ext
+    Main --> Audit
+    Main --> Upd
+    Main --> Price
+    Disc --> State
+    Scan --> State
+    Scan --> Engine
+    IPC --> Scan
+    Ext --> Scan
+    Audit --> Scan
+    Upd --> State
+    Price --> State
+    Set --> ShimInst
+    Find --> OpenF
+
+    subgraph Disk["Persistence (~/.antibluff/)"]
+        Cfg["config.json"]
+        St["state.json (atomic tmp+rename)"]
+        InvDB[("inventory.db (SQLite WAL)")]
+        UseDB[("usage.db (SQLite WAL)")]
+        Prices["prices-cache.json"]
+        Marks["safe_marks.json"]
+        Quar["quarantine/"]
+    end
+
+    State --> Cfg
+    State --> St
+    State --> InvDB
+    Scan --> UseDB
+    Price --> Prices
+    State --> Marks
+    Ext --> Quar
+```
+
 ## Module map
 
 | Group | Modules | Responsibility |

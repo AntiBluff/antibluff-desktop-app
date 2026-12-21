@@ -37,6 +37,44 @@
 - **Usage, Cost & Audit Analytics:** SQLite WAL stores (`inventory.db`, `usage.db`) with daily activity charts, token/CPU tracking, and spend estimation.
 - **Automatic Self-Updates:** Polls [`AntiBluff/antibluff-desktop-app`](https://github.com/AntiBluff/antibluff-desktop-app) GitHub Releases, verifies `.sha256` sidecar checksums, extracts `antibluff-app` and `antibluff-shim`, and applies updates automatically.
 
+## Architecture
+
+```mermaid
+flowchart TD
+    CLI["CLI Installs (npm / yarn / pnpm / pip / pip3 / uv / brew)"]
+    Browser["Browser Extension Folders (Chrome / Brave / Edge / Arc)"]
+    OSched["OS Scheduler (launchd / systemd / schtasks)"]
+
+    CLI --> Shim["antibluff-shim (~/.antibluff/bin)"]
+    Shim -->|"IPC TCP 127.0.0.1:47921"| App
+
+    subgraph App["antibluff-app (GPUI Desktop App)"]
+        IPC["ipc_server (fail-closed gate)"]
+        ExtGuard["ext_watcher (quarantine guard)"]
+        Sched["audit_schedule (--scheduled-audit)"]
+        Disc["13-Ecosystem Discovery"]
+        Scan["scan_runtime"]
+        UI["Views & Tray Icon"]
+        Updater["Auto-Updater (GitHub Releases)"]
+        DB[("SQLite WAL: inventory.db / usage.db")]
+    end
+
+    Browser --> ExtGuard
+    OSched --> Sched
+    IPC --> Scan
+    ExtGuard --> Scan
+    Sched --> Scan
+    Disc --> DB
+    Scan --> DB
+    UI --> Scan
+
+    Scan --> Local["antibluff-local (in-process runner & redb cache)"]
+    Local --> Engine["antibluff-engine"]
+    App -.-> Shared["antibluff-ipc (shared DTOs, config & paths)"]
+    Local -.-> Shared
+    Shim -.-> Shared
+```
+
 ## Workspace Crates
 
 | Crate | Purpose |

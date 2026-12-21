@@ -40,6 +40,78 @@ The overall picture, assembled from the four crate-level documents
         CVE · Jev · agent + generative LLM · skills)
 ```
 
+```mermaid
+flowchart TB
+    subgraph Triggers["Entry Triggers"]
+        CLI["CLI install (npm / yarn / pnpm / pip / pip3 / uv / brew)"]
+        Launch["Second app launch (OpenWindow)"]
+        Browser["New browser extension (Create event)"]
+        OSched["OS scheduler (--scheduled-audit)"]
+    end
+
+    Shim["antibluff-shim (~/.antibluff/bin)"]
+    CLI --> Shim
+    Launch -->|"TCP 127.0.0.1:47921"| IPC
+
+    subgraph App["antibluff-app"]
+        IPC["ipc_server (fail-closed gate & single-instance)"]
+        ExtW["ext_watcher (quarantine guard)"]
+        Audit["audit_schedule (PID lock + daily slot)"]
+        ScanRT["scan_runtime (sessions, queues, cache probe)"]
+        State["State Hub (Arc<Mutex<RuntimeAppState>>)"]
+        Disc["discovery (13 ecosystems, capped walk)"]
+        Views["views: Home · Inventory · Settings (AppShell)"]
+        Update["update_check (GitHub Releases, Unix swap)"]
+        Price["price_feed (24h snapshot)"]
+        Stores[("inventory.db · usage.db · state.json · config.json · prices-cache.json · safe_marks.json")]
+    end
+
+    Shim -->|"TCP 127.0.0.1:47921"| IPC
+    Browser --> ExtW
+    OSched --> Audit
+    IPC --> ScanRT
+    ExtW --> ScanRT
+    Audit --> ScanRT
+    ScanRT --> State
+    ScanRT --> Stores
+    Disc --> State
+    Views --> State
+    Update --> State
+    Price --> State
+
+    subgraph Local["antibluff-local"]
+        Runner["LocalRunner (2-worker tokio runtime)"]
+        Pipeline["ScanPipeline + Detection Skills"]
+        Cache[("report-cache.redb")]
+    end
+
+    subgraph Engine["../antibluff Engine Crates"]
+        Eng["core · fetch · cve · static · binary · llm · skills · engine"]
+    end
+
+    ScanRT --> Runner
+    Runner --> Cache
+    Runner --> Pipeline
+    Pipeline --> Eng
+
+    IPCContract["antibluff-ipc (DTOs · config · paths · branding · safe marks · prices)"]
+    App -.-> IPCContract
+    Local -.-> IPCContract
+    Shim -.-> IPCContract
+
+    subgraph External["Optional External Endpoints"]
+        Reg["Public Package Registries"]
+        GH["GitHub Releases"]
+        PPT["pricepertoken.com"]
+        LLM["Stage-4 Auditor (Agent / Jev / LLM)"]
+    end
+
+    Eng -.-> Reg
+    Eng -.-> LLM
+    Update -.-> GH
+    Price -.-> PPT
+```
+
 Everything runs on this machine. There is no service to sign in to, no license to
 activate, and local package source is never uploaded without a user-configured cloud
 Stage-4 endpoint: installed packages are scanned where they sit; registry metadata

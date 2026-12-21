@@ -20,6 +20,54 @@ Internal modules: `cache.rs`, `config.rs`, `dto.rs`, `job.rs`, `local_runner.rs`
 `pipeline.rs`, `probes.rs`, `prompts.rs`, plus `tests/{config_tests,prompt_tests,runner_tests}.rs`
 (12 unit tests).
 
+## Architecture diagram
+
+```mermaid
+flowchart TB
+    Caller["antibluff-app (scan_runtime / Settings)"]
+    Caller -->|"install_runner / runner()"| Runner["LocalRunner"]
+    Caller -->|"test_auditors()"| Probes["probes.rs (Jev + Generative LLM probes)"]
+
+    subgraph RunnerInternals["LocalRunner Internals"]
+        RT["2-worker tokio runtime (antibluff-engine)"]
+        Job["job.rs (sequential targets, fail-closed allow_installation)"]
+        Cache[("ResultCache (report-cache.redb)")]
+        Placeholder["placeholder() fallback (1-worker + temp cache)"]
+    end
+
+    Runner --> RT
+    Runner --> Job
+    Runner --> Cache
+    Runner -.->|"on init error"| Placeholder
+
+    subgraph Build["build_pipeline (EngineSettings)"]
+        Cfg["config.rs (ScanOptions)"]
+        Prompts["prompts.rs (PromptSettings overrides)"]
+        Skills["~/.antibluff/skills/ (antibluff-skills)"]
+    end
+
+    Job --> Pipeline["Arc<ScanPipeline>"]
+    Cfg --> Pipeline
+    Prompts --> Pipeline
+    Skills --> Pipeline
+
+    subgraph Stage4["Stage 4 Auditors"]
+        Agent["Agentic auditor (default when LlmSettings configured)"]
+        LLM["Generative LLM auditor"]
+        Jev["Jev questioner (fallback: systemone / openai)"]
+    end
+
+    Pipeline --> Stage4
+    Probes --> LLM
+    Probes --> Jev
+
+    subgraph Engine["Sibling ../antibluff Crates"]
+        Crates["core · engine · fetch · cve · static · binary · llm · skills"]
+    end
+
+    Pipeline --> Crates
+```
+
 ## How a job runs
 
 `LocalRunner::scan_job(targets, options, trigger_source, on_event)`:
