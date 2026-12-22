@@ -143,7 +143,7 @@ fn older_jev_settings_load_with_the_systemone_protocol_and_default_cuts() {
 
 #[test]
 fn the_jev_configuration_rules_follow_the_protocol() {
-    // SystemOne always needs a key.
+    // Remote SystemOne always needs a key.
     let systemone = JevSettings {
         enabled: true,
         api_key: None,
@@ -151,7 +151,26 @@ fn the_jev_configuration_rules_follow_the_protocol() {
     };
     assert!(!systemone.is_configured());
 
-    // A chat-protocol loopback endpoint runs without one.
+    // Loopback SystemOne runs without a key.
+    for url in [
+        "http://127.0.0.1:11434/v1/systemone",
+        "http://localhost:11434/v1/systemone",
+        "http://[::1]:11434/v1/systemone",
+    ] {
+        let local_systemone = JevSettings {
+            enabled: true,
+            protocol: "systemone".to_string(),
+            base_url: url.to_string(),
+            api_key: None,
+            ..JevSettings::default()
+        };
+        assert!(
+            local_systemone.is_configured(),
+            "expected loopback systemone to be configured for {url}"
+        );
+    }
+
+    // A chat-protocol loopback endpoint runs without a key.
     let local_chat = JevSettings {
         enabled: true,
         protocol: "openai".to_string(),
@@ -161,7 +180,7 @@ fn the_jev_configuration_rules_follow_the_protocol() {
     };
     assert!(local_chat.is_configured());
 
-    // A remote chat endpoint still needs one.
+    // A remote chat endpoint still needs a key.
     let remote_chat = JevSettings {
         enabled: true,
         protocol: "openai".to_string(),
@@ -171,17 +190,33 @@ fn the_jev_configuration_rules_follow_the_protocol() {
     };
     assert!(!remote_chat.is_configured());
 
-    // An unrecognized protocol value is the calibrated systemone, and its
-    // key rule applies.
-    let typo = JevSettings {
+    // An unrecognized protocol value maps to systemone; remote still needs a key.
+    let typo_remote = JevSettings {
         enabled: true,
         protocol: "openrouter".to_string(),
-        base_url: "http://127.0.0.1:11434/v1".to_string(),
+        base_url: "https://api.sarvam.ai/v2/systemone".to_string(),
         api_key: None,
         ..JevSettings::default()
     };
-    assert!(!typo.is_configured());
-    assert_eq!(typo.protocol_name(), "systemone");
+    assert!(!typo_remote.is_configured());
+    assert_eq!(typo_remote.protocol_name(), "systemone");
+}
+
+#[test]
+fn local_workstation_presets_are_configured_without_api_keys() {
+    let jev = JevSettings::local_workstation();
+    assert!(jev.enabled);
+    assert_eq!(jev.protocol_name(), "systemone");
+    assert_eq!(jev.base_url, "http://127.0.0.1:11434/v1/systemone");
+    assert_eq!(jev.model, "tev1");
+    assert_eq!(jev.api_key, None);
+    assert!(jev.is_configured());
+
+    let llm = LlmSettings::local_workstation();
+    assert!(llm.enabled);
+    assert_eq!(llm.base_url, "http://127.0.0.1:1337/v1");
+    assert_eq!(llm.api_key, None);
+    assert!(llm.is_configured());
 }
 
 #[test]
@@ -211,8 +246,15 @@ fn older_config_files_enable_every_inventory_source() {
     })
     .unwrap();
     let back: AppPersistedConfig = serde_json::from_str(&text).unwrap();
-    assert!(!back.inventory_settings.is_enabled(DiscoveredKind::NpmPackage));
-    assert!(back.inventory_settings.is_enabled(DiscoveredKind::PyPiPackage));
+    assert!(
+        !back
+            .inventory_settings
+            .is_enabled(DiscoveredKind::NpmPackage)
+    );
+    assert!(
+        back.inventory_settings
+            .is_enabled(DiscoveredKind::PyPiPackage)
+    );
 
     let emptied = serde_json::to_value(AppPersistedConfig::default()).unwrap();
     assert_eq!(emptied["inventory_settings"], serde_json::json!({}));
