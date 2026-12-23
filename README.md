@@ -12,6 +12,7 @@
   <a href="https://github.com/AntiBluff/antibluff-desktop-app/actions/workflows/ci.yml"><img src="https://github.com/AntiBluff/antibluff-desktop-app/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="https://github.com/AntiBluff/antibluff-desktop-app/releases/latest"><img src="https://img.shields.io/github/v/release/AntiBluff/antibluff-desktop-app?color=00c853&label=release" alt="Latest Release" /></a>
   <a href="https://github.com/AntiBluff/antibluff-engine"><img src="https://img.shields.io/badge/Engine-antibluff--engine-0f766e" alt="AntiBluff Engine" /></a>
+  <a href="https://github.com/AntiBluff/antibluff-benchmarks"><img src="https://img.shields.io/badge/Benchmarks-99.19%25%20Recall%20%7C%200.20%25%20FPR-16a34a" alt="Verified Benchmarks" /></a>
   <img src="https://img.shields.io/badge/platforms-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey" alt="Platforms" />
   <img src="https://img.shields.io/badge/license-MIT-blue" alt="License" />
 </p>
@@ -27,6 +28,17 @@
   <br />
   <sub><em>Click the preview above to view the full-resolution demo (<a href="assets/demo.mp4">assets/demo.mp4</a>).</em></sub>
 </p>
+
+## Verified Benchmark Results (100% Local AI)
+
+AntiBluff's embedded engine and 100% on-device local AI verification stack (`tev1` via Ollama + `Qwen4-35B-A3B-Q8_0` via `llama-server`, zero cloud API calls, zero code leaving the workstation) were evaluated across **3,251 real-world packages**. Full dataset manifests, SHA-256 digests, sanitized per-package verdicts, and step-by-step replication scripts are available in [`AntiBluff/antibluff-benchmarks`](https://github.com/AntiBluff/antibluff-benchmarks):
+
+| Metric | Result | Benchmark Cohort & Policy |
+|---|---:|---|
+| **Blind Malicious Recall** | **99.19%** (`1,230 / 1,240`) | `1,251` clustered DataDog malicious samples evaluated **blind** (`--no-osv --no-registry-metadata`; `11` zero-file dataset ZIPs excluded per DataDog GuardDog methodology) |
+| **Compromised Library Recall (`compromised_lib`)** | **99.78%** (`453 / 454`) | Backdoored / trojanized upstream package releases |
+| **Benign False-Positive Rate** | **0.20%** (`4 / 1,999`) | Top `2,000` `npm` and `PyPI` packages by download volume (**0.00%** FPR across top `1,000` `npm` packages) |
+| **Specificity / Precision / F1 / MCC** | **99.80%** / **99.68%** / **99.43%** / **0.9909** | `2,588` packages audited locally (`24,513` `tev1` requests, `421` `Qwen4-35B-A3B` escalations, `0` cloud calls) |
 
 ## Key Capabilities
 
