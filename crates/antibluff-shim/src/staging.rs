@@ -4,7 +4,11 @@ use antibluff_ipc::{APP_NAME, APP_NAME_SLUG};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Maximum concurrent package-manager prefetch workers when staging multi-target installs.
+const MAX_STAGE_CONCURRENCY: usize = 4;
 
 /// Download each intercepted target before anything is installed, so the scan reads the
 /// exact artifact the install would consume. Every target maps to a scan target: the
@@ -34,15 +38,9 @@ fn stage_for_scan_into(
         return (specs.to_vec(), None);
     }
 
+    let results = stage_specs_parallel(staging, &tool_lower, specs, stage_single_target);
     let mut staged = Vec::with_capacity(specs.len());
-    for spec in specs {
-        let name = strip_eco_prefix(spec);
-        let local = if name.is_empty() {
-            None
-        } else {
-            stage_single_target(&tool_lower, name, staging)
-        };
-
+    for (spec, local) in specs.iter().zip(results) {
         match local {
             Some(path) => {
                 eprintln!(
@@ -64,6 +62,70 @@ fn stage_for_scan_into(
     (staged, Some(staging.to_path_buf()))
 }
 
+/// Stage `specs` in parallel (bounded by [`MAX_STAGE_CONCURRENCY`]) into isolated per-target
+/// subdirectories (`staging/0`, `staging/1`, …) so concurrent `npm pack` / `pip download`
+/// invocations never race on files in a shared directory. Preserves original spec order.
+fn stage_specs_parallel<F>(
+    staging: &Path,
+    tool_lower: &str,
+    specs: &[String],
+    stage_one: F,
+) -> Vec<Option<PathBuf>>
+where
+    F: Fn(&str, &str, &Path) -> Option<PathBuf> + Sync,
+{
+    if specs.is_empty() {
+        return Vec::new();
+    }
+    if specs.len() == 1 {
+        let name = strip_eco_prefix(&specs[0]);
+        let item_dir = staging.join("0");
+        let res = (!name.is_empty() && fs::create_dir_all(&item_dir).is_ok())
+            .then(|| stage_one(tool_lower, name, &item_dir))
+            .flatten();
+        return vec![res];
+    }
+
+    let worker_count = specs.len().min(MAX_STAGE_CONCURRENCY);
+    let next_idx = AtomicUsize::new(0);
+    let slots: Vec<std::sync::Mutex<Option<PathBuf>>> = (0..specs.len())
+        .map(|_| std::sync::Mutex::new(None))
+        .collect();
+
+    std::thread::scope(|scope| {
+        for _ in 0..worker_count {
+            let next_idx = &next_idx;
+            let slots = &slots;
+            let stage_one = &stage_one;
+            scope.spawn(move || {
+                loop {
+                    let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                    if idx >= specs.len() {
+                        break;
+                    }
+                    let name = strip_eco_prefix(&specs[idx]);
+                    if name.is_empty() {
+                        continue;
+                    }
+                    let item_dir = staging.join(idx.to_string());
+                    if fs::create_dir_all(&item_dir).is_err() {
+                        continue;
+                    }
+                    let res = stage_one(tool_lower, name, &item_dir);
+                    if let Ok(mut guard) = slots[idx].lock() {
+                        *guard = res;
+                    }
+                }
+            });
+        }
+    });
+
+    slots
+        .into_iter()
+        .map(|slot| slot.into_inner().ok().flatten())
+        .collect()
+}
+
 fn stage_single_target(tool_lower: &str, name: &str, staging: &Path) -> Option<PathBuf> {
     match tool_lower {
         "npm" | "yarn" | "pnpm" => pack_with_npm(name, staging),
@@ -73,6 +135,23 @@ fn stage_single_target(tool_lower: &str, name: &str, staging: &Path) -> Option<P
         "brew" => fetch_with_brew(name),
         _ => None,
     }
+}
+
+/// Whether an npm package argument carries an exact pinned version (e.g. `lodash@4.17.21` or
+/// `@scope/pkg@1.0.0`), where `npm pack --prefer-offline` can safely reuse npm's local cacache
+/// without a registry round-trip.
+fn is_exact_npm_pin(spec: &str) -> bool {
+    let Some(at) = spec.rfind('@') else {
+        return false;
+    };
+    if at == 0 {
+        return false;
+    }
+    let ver = &spec[at + 1..];
+    !ver.is_empty()
+        && ver.as_bytes()[0].is_ascii_digit()
+        && ver.contains('.')
+        && !ver.contains(['^', '~', '*', 'x', 'X', '>', '<', '=', '|', ' ', '\t'])
 }
 
 /// The registry name+version a spec's ecosystem prefix carries (`npm:lodash@4` -> `lodash@4`).
@@ -87,15 +166,16 @@ fn strip_eco_prefix(spec: &str) -> &str {
 
 /// `npm pack <spec>` downloads the tarball without extracting it or running any lifecycle
 /// script. Run inside `dir` so the tarball lands there; npm's own cacache is populated too,
-/// so the real install afterwards answers from cache.
+/// so the real install afterwards answers from cache. Exact pinned specs pass
+/// `--prefer-offline` so npm skips a redundant registry round-trip when cacache is warm.
 fn pack_with_npm(spec: &str, dir: &Path) -> Option<PathBuf> {
     eprintln!("\x1b[2m[{APP_NAME}] npm pack {spec}…\x1b[0m");
-    let output = Command::new("npm")
-        .arg("pack")
-        .arg(spec)
-        .current_dir(dir)
-        .output()
-        .ok()?;
+    let mut cmd = Command::new("npm");
+    cmd.arg("pack");
+    if is_exact_npm_pin(spec) {
+        cmd.arg("--prefer-offline");
+    }
+    let output = cmd.arg(spec).current_dir(dir).output().ok()?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     // The tarball filename is the last stdout line; warnings go to stderr.
     let tarball = stdout
@@ -229,6 +309,52 @@ mod tests {
         fs::write(dir.join("newer.whl"), b"ab").unwrap();
         let newest = latest_file_in(&dir).expect("a file exists");
         assert!(newest.ends_with("newer.whl"), "newest is {newest:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exact_npm_pins_are_distinguished_from_ranges_and_tags() {
+        assert!(is_exact_npm_pin("lodash@4.17.21"));
+        assert!(is_exact_npm_pin("@scope/pkg@1.0.0"));
+        assert!(is_exact_npm_pin("react@19.0.0-rc.1"));
+
+        assert!(!is_exact_npm_pin("lodash"));
+        assert!(!is_exact_npm_pin("@scope/pkg"));
+        assert!(!is_exact_npm_pin("lodash@latest"));
+        assert!(!is_exact_npm_pin("lodash@^4.17.0"));
+        assert!(!is_exact_npm_pin("lodash@~4.17.0"));
+        assert!(!is_exact_npm_pin("lodash@4"));
+        assert!(!is_exact_npm_pin("lodash@4.x"));
+    }
+
+    #[test]
+    fn parallel_staging_isolates_subdirs_and_preserves_order() {
+        let dir = std::env::temp_dir().join(format!(
+            "{APP_NAME_SLUG}-parallel-stage-{}-{}",
+            std::process::id(),
+            millis_now()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        let specs = vec![
+            "npm:alpha@1.0.0".to_string(),
+            "npm:beta@2.0.0".to_string(),
+            "npm:gamma@3.0.0".to_string(),
+            "npm:delta@4.0.0".to_string(),
+        ];
+
+        let results = stage_specs_parallel(&dir, "npm", &specs, |_tool, name, item_dir| {
+            let file = item_dir.join(format!("{name}.tgz"));
+            fs::write(&file, name.as_bytes()).ok()?;
+            Some(file)
+        });
+
+        assert_eq!(results.len(), 4);
+        assert!(results[0].as_ref().unwrap().ends_with("0/alpha@1.0.0.tgz"));
+        assert!(results[1].as_ref().unwrap().ends_with("1/beta@2.0.0.tgz"));
+        assert!(results[2].as_ref().unwrap().ends_with("2/gamma@3.0.0.tgz"));
+        assert!(results[3].as_ref().unwrap().ends_with("3/delta@4.0.0.tgz"));
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

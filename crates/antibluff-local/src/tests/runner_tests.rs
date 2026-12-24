@@ -151,3 +151,94 @@ fn placeholder_runner_reports_its_own_scan_failures() {
     assert_eq!(job.status, "failed");
     assert!(job.error_message.is_some());
 }
+
+#[test]
+fn staged_archives_reuse_warm_cache_by_content_sha256_and_alias_pinned_specs() {
+    let (runner, _keep) = runner_with_temp();
+    let src = tempfile::tempdir().unwrap();
+    let stage1 = tempfile::tempdir().unwrap();
+    let stage2 = tempfile::tempdir().unwrap();
+
+    // Build a minimal valid npm .tgz archive in two distinct ephemeral staging directories
+    // (simulating two consecutive `antibluff-shim` invocations with different temp paths).
+    let pkg_root = src.path().join("package");
+    std::fs::create_dir_all(&pkg_root).unwrap();
+    std::fs::write(
+        pkg_root.join("package.json"),
+        r#"{"name":"fast-pkg","version":"1.2.3","main":"index.js"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        pkg_root.join("index.js"),
+        "module.exports = (x) => x + 1;\n",
+    )
+    .unwrap();
+
+    let tgz1 = stage1.path().join("fast-pkg-1.2.3.tgz");
+    let status = std::process::Command::new("tar")
+        .args(["-czf"])
+        .arg(&tgz1)
+        .arg("-C")
+        .arg(src.path())
+        .arg("package")
+        .status()
+        .expect("tar is available to build test archive");
+    assert!(status.success(), "tar failed to create test .tgz");
+
+    let tgz2 = stage2.path().join("fast-pkg-1.2.3.tgz");
+    std::fs::copy(&tgz1, &tgz2).unwrap();
+
+    let opts = scan_options();
+    let target1 = tgz1.display().to_string();
+    let target2 = tgz2.display().to_string();
+
+    // Cold scan of the first staged tarball.
+    let job1 = runner
+        .scan_job(
+            std::slice::from_ref(&target1),
+            &opts,
+            "cli_intercept:npm",
+            &mut |_| {},
+        )
+        .expect("tarball scan succeeds");
+    assert_eq!(job1.status, "completed");
+    assert!(!job1.reports[0].cache_hit);
+
+    // Second staged copy in a brand-new temp dir hits warm cache by content SHA-256!
+    let lookup_archive = runner.lookup_cached_verdicts(std::slice::from_ref(&target2), &opts);
+    assert!(lookup_archive.missing.is_empty());
+    assert_eq!(lookup_archive.hits.len(), 1);
+    assert!(lookup_archive.hits[0].cache_hit);
+    assert_eq!(lookup_archive.hits_allowed, job1.allow_installation);
+    assert_eq!(lookup_archive.worst_verdict, job1.overall_verdict);
+
+    // Aliasing the matching pinned registry spec warms `npm:fast-pkg@1.2.3` too, while
+    // mismatched or floating specs are ignored.
+    runner.alias_pinned_specs(
+        std::slice::from_ref(&target1),
+        &["npm:fast-pkg@1.2.3".to_string()],
+        &opts,
+    );
+    runner.alias_pinned_specs(
+        std::slice::from_ref(&target1),
+        &["npm:other-pkg@9.9.9".to_string()],
+        &opts,
+    );
+
+    let lookup_pinned = runner.lookup_cached_verdicts(
+        &[
+            "npm:fast-pkg@1.2.3".to_string(),
+            "npm:fast-pkg".to_string(),
+            "npm:other-pkg@9.9.9".to_string(),
+        ],
+        &opts,
+    );
+    assert_eq!(lookup_pinned.hits.len(), 1);
+    assert_eq!(
+        lookup_pinned.missing,
+        vec![
+            "npm:fast-pkg".to_string(),
+            "npm:other-pkg@9.9.9".to_string()
+        ]
+    );
+}

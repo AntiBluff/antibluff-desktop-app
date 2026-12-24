@@ -32,7 +32,7 @@ pub use config::{
     PromptContextSettings, PromptSettings, SkillSettings,
 };
 pub use discovered::{DiscoveredItem, DiscoveredKind, SCAN_FAILED_VERDICT};
-pub use ipc::{IpcRequest, IpcResponseFrame};
+pub use ipc::{CachedDecision, IpcRequest, IpcResponseFrame};
 pub use paths::{
     DEFAULT_IPC_TCP_ADDR, antibluff_config_path, antibluff_home_dir, antibluff_quarantine_dir,
     antibluff_shims_dir, antibluff_skills_dir, antibluff_state_path, compute_device_fingerprint,

@@ -43,7 +43,7 @@ pub(in crate::scan_runtime) fn wait_for_inventory(
             .map(|guard| guard.inventory_settled)
             .unwrap_or(true)
     };
-    if session.total <= 1 {
+    if session.total <= 1 || session.trigger_source.starts_with("cli_intercept:") {
         return settled();
     }
     let started = Instant::now();

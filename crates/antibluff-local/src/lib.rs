@@ -28,5 +28,5 @@ mod prompts;
 mod tests;
 
 pub use config::EngineSettings;
-pub use local_runner::{LocalRunner, install_runner, runner};
+pub use local_runner::{CachedVerdictLookup, LocalRunner, install_runner, runner};
 pub use probes::AuditorProbe;

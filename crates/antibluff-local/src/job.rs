@@ -1,5 +1,6 @@
 //! Async scan-job execution and synchronous progress-event pumping.
 
+use std::collections::VecDeque;
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
@@ -11,10 +12,15 @@ use antibluff_ipc::{
     ScanJobResponseDto, ScanOptionsDto, ScanReportDto, ScanSseEventDto, verdict_allows,
 };
 use chrono::{DateTime, Utc};
+use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 use crate::cache::{cache_key, load_cached_report, rescore_cached_report};
 use crate::dto::{engine_scan_options, progress_event, report_to_dto, verdict_rank};
+
+/// Maximum number of upcoming registry targets speculatively prefetched while the current
+/// target runs Stages 2–4.
+const PREFETCH_LOOKAHEAD: usize = 2;
 
 /// What the spawned scan task sends the calling thread: progress events, then one outcome.
 pub(crate) enum PumpMessage {
@@ -38,6 +44,9 @@ pub(crate) struct JobParams {
 }
 
 /// Run the per-target loop on the runtime and feed events into `tx`.
+///
+/// When a job carries multiple targets, upcoming uncached registry specs are speculatively
+/// prefetched into the fetcher's artifact cache while the current target executes Stages 2–4.
 pub(crate) async fn run_job(
     params: JobParams,
     tx: Sender<PumpMessage>,
@@ -47,7 +56,20 @@ pub(crate) async fn run_job(
     let mut max_risk_score = 0u32;
     let mut failed_message: Option<String> = None;
 
-    for target in &params.targets {
+    let mut prefetches: VecDeque<JoinHandle<()>> = VecDeque::new();
+    let mut next_prefetch_idx: usize = 1;
+
+    for (idx, target) in params.targets.iter().enumerate() {
+        while next_prefetch_idx < params.targets.len()
+            && next_prefetch_idx <= idx + PREFETCH_LOOKAHEAD
+        {
+            if let Some(handle) = maybe_spawn_prefetch(&params, &params.targets[next_prefetch_idx])
+            {
+                prefetches.push_back(handle);
+            }
+            next_prefetch_idx += 1;
+        }
+
         match scan_target(&params, target, &tx).await {
             Ok(report) => {
                 let verdict_label = report.verdict.to_string();
@@ -62,6 +84,10 @@ pub(crate) async fn run_job(
                 break;
             }
         }
+    }
+
+    for handle in prefetches {
+        handle.abort();
     }
 
     let completed_at = Utc::now();
@@ -156,6 +182,30 @@ async fn scan_target(
     )));
 
     Ok(report)
+}
+
+/// Best-effort speculative tarball prefetch for an upcoming registry target.
+/// Skips local paths and targets that already have a same-epoch cached report.
+fn maybe_spawn_prefetch(params: &JobParams, target: &str) -> Option<JoinHandle<()>> {
+    let spec = TargetSpec::parse(target).ok()?;
+    if spec.local_path.is_some() {
+        return None;
+    }
+    if !params.options.force_refresh
+        && load_cached_report(
+            &params.cache,
+            target,
+            &params.options,
+            &params.skills_digest,
+        )
+        .is_some()
+    {
+        return None;
+    }
+    let pipeline = Arc::clone(&params.pipeline);
+    Some(tokio::spawn(async move {
+        let _ = pipeline.fetcher.fetch(&spec).await;
+    }))
 }
 
 /// Deliver the events while the job runs, then hand back its outcome.

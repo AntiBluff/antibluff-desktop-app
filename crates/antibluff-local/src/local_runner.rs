@@ -5,18 +5,40 @@ use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use antibluff_core::ResultCache;
 use antibluff_engine::ScanPipeline;
 use antibluff_ipc::{
-    APP_NAME_SLUG, AppPersistedConfig, JevSettings, LlmSettings, PromptSettings,
-    ScanJobResponseDto, ScanOptionsDto, ScanSseEventDto, SkillSettings,
+    APP_NAME_SLUG, AppPersistedConfig, FindingDto, JevSettings, LlmSettings, PromptSettings,
+    ScanJobResponseDto, ScanOptionsDto, ScanReportDto, ScanSseEventDto, SkillSettings,
+    verdict_allows,
 };
 use anyhow::{Context, Result};
 use chrono::Utc;
 use uuid::Uuid;
 
-use crate::cache::is_target_cached;
+use crate::cache::{
+    cache_key, is_pinned_registry_spec, is_target_cached, is_warm_cache_eligible,
+    load_cached_report, pinned_spec_matches_report, rescore_cached_report,
+};
 use crate::config::EngineSettings;
+use crate::dto::{report_to_dto, verdict_rank};
 use crate::job::{JobParams, PumpMessage, pump, run_job};
 use crate::pipeline::build_pipeline;
 use crate::probes::{AuditorProbe, test_jev, test_llm};
+
+/// Result of a fast-path warm-cache lookup for pre-install targets.
+#[derive(Debug, Clone)]
+pub struct CachedVerdictLookup {
+    /// Rescored reports for targets that hit the same-epoch cache.
+    pub hits: Vec<ScanReportDto>,
+    /// Targets that were either unpinned or not present in the cache.
+    pub missing: Vec<String>,
+    /// Worst verdict across `hits` (`None` when `hits` is empty).
+    pub worst_verdict: Option<String>,
+    /// Maximum risk score across `hits`.
+    pub max_risk_score: u32,
+    /// `true` when every cached hit is allowed under the caller's `block_on_suspicious` option.
+    pub hits_allowed: bool,
+    /// All findings across `hits`.
+    pub findings: Vec<FindingDto>,
+}
 
 /// One engine instance in the app process: the pipeline, its report cache, and its runtime.
 pub struct LocalRunner {
@@ -105,6 +127,95 @@ impl LocalRunner {
             .filter(|target| is_target_cached(&self.cache, target, options, digest))
             .cloned()
             .collect()
+    }
+
+    /// Fast-path warm-cache verdict lookup for pre-install interception.
+    ///
+    /// Only exact pinned registry specs (`npm:pkg@1.2.3`, `pypi:pkg==1.2.3`) and existing
+    /// local archive files (keyed by content SHA-256) are eligible; floating specs always
+    /// appear in `missing` so the install checks what the registry currently serves.
+    /// Every hit is rescored against the current engine verdict formula and checked against
+    /// `options.block_on_suspicious`.
+    pub fn lookup_cached_verdicts(
+        &self,
+        targets: &[String],
+        options: &ScanOptionsDto,
+    ) -> CachedVerdictLookup {
+        if options.force_refresh {
+            return CachedVerdictLookup {
+                hits: Vec::new(),
+                missing: targets.to_vec(),
+                worst_verdict: None,
+                max_risk_score: 0,
+                hits_allowed: true,
+                findings: Vec::new(),
+            };
+        }
+
+        let digest = &self.settings.skills.digest;
+        let mut hits = Vec::new();
+        let mut missing = Vec::new();
+        let mut worst_verdict = String::new();
+        let mut max_risk_score = 0u32;
+        let mut hits_allowed = true;
+        let mut findings = Vec::new();
+
+        for target in targets {
+            if !is_warm_cache_eligible(target) {
+                missing.push(target.clone());
+                continue;
+            }
+            let Some(mut report) = load_cached_report(&self.cache, target, options, digest) else {
+                missing.push(target.clone());
+                continue;
+            };
+            rescore_cached_report(&mut report);
+            let verdict_label = report.verdict.to_string();
+            if verdict_rank(&verdict_label) > verdict_rank(&worst_verdict) {
+                worst_verdict = verdict_label.clone();
+            }
+            max_risk_score = max_risk_score.max(report.risk_score);
+            hits_allowed &= verdict_allows(&verdict_label, options.block_on_suspicious);
+            let dto = report_to_dto(report, antibluff_engine::ENGINE_VERSION);
+            findings.extend(dto.findings.iter().cloned());
+            hits.push(dto);
+        }
+
+        CachedVerdictLookup {
+            hits,
+            missing,
+            worst_verdict: (!worst_verdict.is_empty()).then_some(worst_verdict),
+            max_risk_score,
+            hits_allowed,
+            findings,
+        }
+    }
+
+    /// Alias completed reports for shim-staged archives under their original pinned registry
+    /// specs whenever the resolved package name and version match, so subsequent installs of
+    /// the same pinned spec hit the warm cache without staging or re-scanning.
+    pub fn alias_pinned_specs(
+        &self,
+        scanned_targets: &[String],
+        source_specs: &[String],
+        options: &ScanOptionsDto,
+    ) {
+        if options.force_refresh || scanned_targets.len() != source_specs.len() {
+            return;
+        }
+        let digest = &self.settings.skills.digest;
+        for (target, spec) in scanned_targets.iter().zip(source_specs.iter()) {
+            if target == spec || !is_pinned_registry_spec(spec) {
+                continue;
+            }
+            let Some(report) = load_cached_report(&self.cache, target, options, digest) else {
+                continue;
+            };
+            if pinned_spec_matches_report(spec, &report) {
+                self.cache
+                    .insert_json(&cache_key(spec, options, digest), &report);
+            }
+        }
     }
 
     /// Probe the configured Stage-4 auditors with one tiny real request each, through the
