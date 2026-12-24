@@ -53,6 +53,53 @@ pub struct ModelCatalog {
     pub fetching: bool,
 }
 
+/// Live readiness state of one probed local model server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LocalServerStatus {
+    /// Server responded with at least one model and is ready to serve.
+    Ready,
+    /// Server is reachable on loopback but requires a Bearer API key (HTTP 401/403).
+    AuthRequired,
+    /// Server responded but listed no usable models or returned an unexpected status.
+    NoModels(String),
+    /// Could not connect within the local probe timeout.
+    Offline,
+}
+
+/// Probe result for one well-known local model server (`:11434` or `:1337`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalServerProbe {
+    /// Display name for the server row.
+    pub label: String,
+    /// Base URL applied when the user selects this server.
+    pub base_url: String,
+    /// Protocol for Jev (`"systemone"` or `"openai"`); empty for the generative LLM.
+    pub protocol: String,
+    /// Readiness status reported by the probe.
+    pub status: LocalServerStatus,
+    /// Sorted, deduplicated model IDs returned by the server.
+    pub models: Vec<String>,
+    /// Recommended model chosen from `models`.
+    pub recommended_model: Option<String>,
+    /// True when the probe confirmed a decision model (e.g., `tev1`).
+    pub has_decision_model: bool,
+    /// Round-trip probe latency in milliseconds when the server responded.
+    pub latency_ms: Option<u64>,
+}
+
+/// Runtime snapshot of local model server auto-discovery in Settings.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LocalServersSnapshot {
+    /// True while a background probe pass is in flight.
+    pub probing: bool,
+    /// True once at least one probe pass has been started this session.
+    pub probed_once: bool,
+    /// Probe result for the local Jev / Ollama server (`127.0.0.1:11434`).
+    pub jev_server: Option<LocalServerProbe>,
+    /// Probe result for the local OpenAI-compatible server (`127.0.0.1:1337`).
+    pub llm_server: Option<LocalServerProbe>,
+}
+
 /// One skill folder the Settings card lists: what the engine's loader found,
 /// plus the toggle state the config records. Runtime only — the folder on disk
 /// is the source of truth, this is a display snapshot.

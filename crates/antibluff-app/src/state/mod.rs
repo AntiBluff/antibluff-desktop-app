@@ -27,8 +27,8 @@ pub(crate) use remote::update_os_dock_from_bg;
 pub use remote::{collect_all_findings, mark_item_safe, toggle_cli_shims, unmark_item_safe};
 pub use runtime::{RuntimeAppState, SharedAppState};
 pub use types::{
-    ActiveScanProgress, DiscoveryProgress, ModelCatalog, SkillsSnapshotEntry,
-    refresh_skills_snapshot,
+    ActiveScanProgress, DiscoveryProgress, LocalServerProbe, LocalServerStatus,
+    LocalServersSnapshot, ModelCatalog, SkillsSnapshotEntry, refresh_skills_snapshot,
 };
 
 pub use crate::scan_runtime::{

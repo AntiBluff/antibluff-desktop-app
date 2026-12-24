@@ -146,6 +146,7 @@ pub(super) fn runtime_with(sessions: Vec<PersistedScanSession>) -> RuntimeAppSta
         model_test_result: None,
         jev_models: crate::state::ModelCatalog::default(),
         llm_models: crate::state::ModelCatalog::default(),
+        local_servers: crate::state::LocalServersSnapshot::default(),
         usage_totals: crate::usage_db::UsageTotals::default(),
         last_spending_scan: None,
         usage_history: crate::usage_db::UsageHistory::default(),

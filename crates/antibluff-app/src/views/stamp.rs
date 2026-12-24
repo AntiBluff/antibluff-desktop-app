@@ -46,6 +46,9 @@ pub(super) struct LiveUiStamp {
     /// new list) repaints the window, so an open Models dropdown shows its
     /// rows without waiting for the next interaction.
     pub(super) model_catalogs_mix: u64,
+    /// Digest of local model server auto-discovery probes (`:11434` & `:1337`),
+    /// so readiness chips and model counts repaint as soon as a probe lands.
+    pub(super) local_servers_mix: u64,
     /// Digest of the tracked price snapshot: a refresh landing (a new
     /// fetched-at, or the first snapshot at all) repaints the Usage card's
     /// estimated cost.
@@ -122,6 +125,45 @@ pub(super) fn live_ui_stamp(state: &RuntimeAppState) -> LiveUiStamp {
                 model_catalogs_mix = model_catalogs_mix
                     .wrapping_mul(131)
                     .wrapping_add(u64::from(byte));
+            }
+        }
+    }
+    // Local model server auto-discovery: probing flag plus each probed server's
+    // status, latency, and discovered models so the Settings card repaints when
+    // background discovery lands.
+    let mut local_servers_mix = mix(
+        u64::from(state.local_servers.probing),
+        u64::from(state.local_servers.probed_once),
+    );
+    for probe in [
+        state.local_servers.jev_server.as_ref(),
+        state.local_servers.llm_server.as_ref(),
+    ] {
+        local_servers_mix = mix(local_servers_mix, u64::from(probe.is_some()));
+        if let Some(probe) = probe {
+            let status_tag: u64 = match &probe.status {
+                crate::state::LocalServerStatus::Ready => 1,
+                crate::state::LocalServerStatus::AuthRequired => 2,
+                crate::state::LocalServerStatus::NoModels(_) => 3,
+                crate::state::LocalServerStatus::Offline => 4,
+            };
+            local_servers_mix = mix(local_servers_mix, status_tag);
+            local_servers_mix = mix(local_servers_mix, probe.models.len() as u64);
+            local_servers_mix = mix(local_servers_mix, u64::from(probe.has_decision_model));
+            local_servers_mix = mix(local_servers_mix, probe.latency_ms.unwrap_or(0));
+            if let Some(rec) = &probe.recommended_model {
+                for byte in rec.bytes() {
+                    local_servers_mix = local_servers_mix
+                        .wrapping_mul(131)
+                        .wrapping_add(u64::from(byte));
+                }
+            }
+            if let crate::state::LocalServerStatus::NoModels(msg) = &probe.status {
+                for byte in msg.bytes() {
+                    local_servers_mix = local_servers_mix
+                        .wrapping_mul(131)
+                        .wrapping_add(u64::from(byte));
+                }
             }
         }
     }
@@ -211,6 +253,7 @@ pub(super) fn live_ui_stamp(state: &RuntimeAppState) -> LiveUiStamp {
         log_len: state.interception_log.len(),
         queue_mix,
         model_catalogs_mix,
+        local_servers_mix,
         live_prices_mix,
         skills_mix,
     }

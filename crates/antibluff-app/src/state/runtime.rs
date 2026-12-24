@@ -12,7 +12,9 @@ use antibluff_ipc::{
 use crate::discovery::INVENTORY_SOURCES;
 
 use super::branding::brand_status;
-use super::types::{ActiveScanProgress, DiscoveryProgress, ModelCatalog, SkillsSnapshot};
+use super::types::{
+    ActiveScanProgress, DiscoveryProgress, LocalServersSnapshot, ModelCatalog, SkillsSnapshot,
+};
 
 /// Everything the app keeps in memory between renders, behind one mutex.
 pub struct RuntimeAppState {
@@ -59,6 +61,9 @@ pub struct RuntimeAppState {
     /// The models the generative-auditor endpoint listed, for the Settings
     /// model dropdown.
     pub llm_models: ModelCatalog,
+    /// Auto-discovered local model servers (`:11434` and `:1337`) and their
+    /// live readiness status for the Settings page.
+    pub local_servers: LocalServersSnapshot,
     /// Live totals from the usage ledger, refreshed when the Settings page renders.
     pub usage_totals: crate::usage_db::UsageTotals,
     /// The most recent audit that actually spent resources, for the usage card.
@@ -116,6 +121,7 @@ impl RuntimeAppState {
             model_test_result: None,
             jev_models: ModelCatalog::default(),
             llm_models: ModelCatalog::default(),
+            local_servers: LocalServersSnapshot::default(),
             usage_totals: crate::usage_db::totals(),
             last_spending_scan: crate::usage_db::last_spending_row(),
             usage_history: crate::usage_db::history(),

@@ -20,6 +20,7 @@
 mod actions;
 mod catalog;
 mod form;
+mod local_discovery;
 mod menu;
 mod probe;
 mod section;

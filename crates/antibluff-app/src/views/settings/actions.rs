@@ -1,7 +1,8 @@
 //! Actions for Model settings: toggles, protocol switch, save, apply, and test.
 
 use super::super::AntiBluffMainWindow;
-use super::catalog::{ModelSlot, start_model_fetch};
+use super::catalog::{ModelSlot, fetch_key, start_model_fetch};
+use super::local_discovery::start_local_discovery;
 use super::probe::test_connections;
 use gpui_kit::{Context, Window};
 
@@ -189,5 +190,113 @@ impl AntiBluffMainWindow {
         std::thread::spawn(move || {
             test_connections(&state);
         });
+    }
+
+    /// Probe running local model servers (`:11434` and `:1337`) on a background thread.
+    ///
+    /// Passes any API keys currently entered in the form so authenticated local servers
+    /// (such as a Bearer-protected `:1337` GGUF server) can list their models immediately.
+    pub(super) fn probe_local_model_servers(&mut self, force: bool, cx: &mut Context<Self>) {
+        let jev_key = Some(self.jev_key_val.trim().to_string()).filter(|k| !k.is_empty());
+        let llm_key = Some(self.llm_key_val.trim().to_string()).filter(|k| !k.is_empty());
+        start_local_discovery(&self.state, jev_key, llm_key, force);
+        if force {
+            cx.notify();
+        }
+    }
+
+    /// Apply a discovered local server (`:11434` for Jev or `:1337` for Generative LLM)
+    /// into the form, populate its model dropdown, enable the auditor, and save.
+    pub(super) fn apply_detected_local_server(
+        &mut self,
+        slot: ModelSlot,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let probe = {
+            let Ok(guard) = self.state.lock() else {
+                return;
+            };
+            match slot {
+                ModelSlot::Jev => guard.local_servers.jev_server.clone(),
+                ModelSlot::Llm => guard.local_servers.llm_server.clone(),
+            }
+        };
+        let Some(probe) = probe else {
+            return;
+        };
+
+        match slot {
+            ModelSlot::Jev => {
+                if !probe.protocol.is_empty() {
+                    self.jev_protocol_val = probe.protocol.clone();
+                }
+                self.jev_url_val = probe.base_url.clone();
+                self.jev_url_input.update(cx, |input, cx| {
+                    input.set_value(probe.base_url.clone(), window, cx)
+                });
+                if let Some(model) = &probe.recommended_model {
+                    self.jev_model_val = model.clone();
+                    self.jev_model_input
+                        .update(cx, |input, cx| input.set_value(model.clone(), window, cx));
+                }
+                self.jev_temp_val = "0.0".to_string();
+                self.jev_temp_input.update(cx, |input, cx| {
+                    input.set_value("0.0".to_string(), window, cx)
+                });
+                self.jev_price_in_val.clear();
+                self.jev_price_in_input
+                    .update(cx, |input, cx| input.set_value(String::new(), window, cx));
+                self.jev_price_out_val.clear();
+                self.jev_price_out_input
+                    .update(cx, |input, cx| input.set_value(String::new(), window, cx));
+                if let Ok(mut guard) = self.state.lock() {
+                    guard.config.jev_settings.enabled = true;
+                    if !probe.models.is_empty() {
+                        let key =
+                            Some(self.jev_key_val.trim().to_string()).filter(|k| !k.is_empty());
+                        guard.jev_models.ids = probe.models;
+                        guard.jev_models.fetched_for =
+                            fetch_key(&probe.base_url, &key).unwrap_or_default();
+                        guard.jev_models.status = None;
+                        guard.jev_models.fetching = false;
+                    }
+                }
+            }
+            ModelSlot::Llm => {
+                self.llm_url_val = probe.base_url.clone();
+                self.llm_url_input.update(cx, |input, cx| {
+                    input.set_value(probe.base_url.clone(), window, cx)
+                });
+                if let Some(model) = &probe.recommended_model {
+                    self.llm_model_val = model.clone();
+                    self.llm_model_input
+                        .update(cx, |input, cx| input.set_value(model.clone(), window, cx));
+                }
+                self.llm_temp_val = "0.0".to_string();
+                self.llm_temp_input.update(cx, |input, cx| {
+                    input.set_value("0.0".to_string(), window, cx)
+                });
+                self.llm_price_in_val.clear();
+                self.llm_price_in_input
+                    .update(cx, |input, cx| input.set_value(String::new(), window, cx));
+                self.llm_price_out_val.clear();
+                self.llm_price_out_input
+                    .update(cx, |input, cx| input.set_value(String::new(), window, cx));
+                if let Ok(mut guard) = self.state.lock() {
+                    guard.config.llm_settings.enabled = true;
+                    if !probe.models.is_empty() {
+                        let key =
+                            Some(self.llm_key_val.trim().to_string()).filter(|k| !k.is_empty());
+                        guard.llm_models.ids = probe.models;
+                        guard.llm_models.fetched_for =
+                            fetch_key(&probe.base_url, &key).unwrap_or_default();
+                        guard.llm_models.status = None;
+                        guard.llm_models.fetching = false;
+                    }
+                }
+            }
+        }
+        self.save_model_settings(cx);
     }
 }
