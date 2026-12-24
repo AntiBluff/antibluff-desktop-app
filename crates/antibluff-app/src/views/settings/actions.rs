@@ -3,6 +3,7 @@
 use super::super::AntiBluffMainWindow;
 use super::catalog::{ModelSlot, start_model_fetch};
 use super::probe::test_connections;
+use antibluff_ipc::{JevSettings, LlmSettings};
 use gpui_kit::{Context, Window};
 
 impl AntiBluffMainWindow {
@@ -43,6 +44,64 @@ impl AntiBluffMainWindow {
                 .update(cx, |input, cx| input.set_value(url.to_string(), window, cx));
         }
         cx.notify();
+    }
+
+    /// Applies the one-click Local Workstation preset (SystemOne `tev1` on `:11434`
+    /// plus local OpenAI-compatible LLM on `:1337`), saves, and rebuilds the engine.
+    pub(super) fn apply_local_workstation_preset(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let jev = JevSettings::local_workstation();
+        let llm = LlmSettings::local_workstation();
+
+        self.jev_protocol_val = jev.protocol.clone();
+        self.jev_url_val = jev.base_url.clone();
+        self.jev_key_val.clear();
+        self.jev_model_val = jev.model.clone();
+        self.jev_temp_val = "0".to_string();
+        self.jev_price_in_val.clear();
+        self.jev_price_out_val.clear();
+
+        self.llm_url_val = llm.base_url.clone();
+        self.llm_key_val.clear();
+        self.llm_model_val = llm.model.clone();
+        self.llm_temp_val = "0".to_string();
+        self.llm_price_in_val.clear();
+        self.llm_price_out_val.clear();
+
+        self.jev_url_input
+            .update(cx, |input, cx| input.set_value(jev.base_url, window, cx));
+        self.jev_key_input
+            .update(cx, |input, cx| input.set_value(String::new(), window, cx));
+        self.jev_model_input
+            .update(cx, |input, cx| input.set_value(jev.model, window, cx));
+        self.jev_temp_input
+            .update(cx, |input, cx| input.set_value("0".to_string(), window, cx));
+        self.jev_price_in_input
+            .update(cx, |input, cx| input.set_value(String::new(), window, cx));
+        self.jev_price_out_input
+            .update(cx, |input, cx| input.set_value(String::new(), window, cx));
+
+        self.llm_url_input
+            .update(cx, |input, cx| input.set_value(llm.base_url, window, cx));
+        self.llm_key_input
+            .update(cx, |input, cx| input.set_value(String::new(), window, cx));
+        self.llm_model_input
+            .update(cx, |input, cx| input.set_value(llm.model, window, cx));
+        self.llm_temp_input
+            .update(cx, |input, cx| input.set_value("0".to_string(), window, cx));
+        self.llm_price_in_input
+            .update(cx, |input, cx| input.set_value(String::new(), window, cx));
+        self.llm_price_out_input
+            .update(cx, |input, cx| input.set_value(String::new(), window, cx));
+
+        if let Ok(mut guard) = self.state.lock() {
+            guard.config.jev_settings.enabled = true;
+            guard.config.llm_settings.enabled = true;
+        }
+        self.save_model_settings(cx);
     }
 
     /// Flips the generative auditor on or off in the saved config, then

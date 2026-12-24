@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct JevSettings {
-    /// Master toggle for the Jev questioner; an API key or a loopback chat endpoint is
+    /// Master toggle for the Jev questioner; an API key or a loopback endpoint is
     /// still required (see [`Self::is_configured`]).
     pub enabled: bool,
     /// The wire protocol the endpoint speaks: `systemone` (Sarvam TypeSafe System One,
@@ -18,8 +18,7 @@ pub struct JevSettings {
     /// Base URL; blank falls back to the endpoint default in the engine (Sarvam
     /// SystemOne, or OpenAI's chat endpoint under the `openai` protocol).
     pub base_url: String,
-    /// API key; absent or blank keeps Stage 4 disabled unless the endpoint is loopback
-    /// and the protocol is `openai`.
+    /// API key; absent or blank keeps Stage 4 disabled unless the endpoint is loopback.
     pub api_key: Option<String>,
     /// Model name passed to the endpoint.
     pub model: String,
@@ -88,12 +87,29 @@ impl JevSettings {
         }
     }
 
+    /// Local workstation preset: native SystemOne (`tev1`) on loopback `:11434`,
+    /// running keyless.
+    #[must_use]
+    pub fn local_workstation() -> Self {
+        Self {
+            enabled: true,
+            protocol: "systemone".to_string(),
+            base_url: "http://127.0.0.1:11434/v1/systemone".to_string(),
+            api_key: None,
+            model: "tev1".to_string(),
+            temperature: 0.0,
+            price_per_mtok_in: 0.0,
+            price_per_mtok_out: 0.0,
+            ..Self::default()
+        }
+    }
+
     /// Stage 4 actually runs: the toggle is on and either an API key is present
-    /// or the endpoint is loopback under the `openai` protocol (a local chat
-    /// server needs no key, like the generative auditor's rule).
+    /// or the endpoint is loopback (a local server needs no key under either
+    /// `systemone` or `openai`, matching the engine's loopback rule).
     #[must_use]
     pub fn is_configured(&self) -> bool {
-        let keyless_local = self.protocol_name() == "openai" && is_local_endpoint(&self.base_url);
+        let keyless_local = is_local_endpoint(&self.base_url);
         self.enabled && (has_non_empty_key(self.api_key.as_deref()) || keyless_local)
     }
 }
@@ -146,6 +162,21 @@ impl Default for LlmSettings {
 }
 
 impl LlmSettings {
+    /// Local workstation preset: OpenAI-compatible local LLM server on loopback `:1337`.
+    #[must_use]
+    pub fn local_workstation() -> Self {
+        Self {
+            enabled: true,
+            base_url: "http://127.0.0.1:1337/v1".to_string(),
+            api_key: None,
+            model: String::new(),
+            temperature: 0.0,
+            price_per_mtok_in: 0.0,
+            price_per_mtok_out: 0.0,
+            ..Self::default()
+        }
+    }
+
     /// The auditor runs when enabled and either a key is set or the endpoint is loopback,
     /// matching the engine's "local servers need no key" rule.
     #[must_use]

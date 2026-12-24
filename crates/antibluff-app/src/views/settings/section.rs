@@ -26,6 +26,22 @@ impl AntiBluffMainWindow {
         // The protocol the form is holding decides which button reads active,
         // the same way it decides the request the engine sends.
         let jev_chat = self.jev_protocol_val == "openai";
+        let local_workstation_active = !jev_chat
+            && self.jev_url_val.trim() == "http://127.0.0.1:11434/v1/systemone"
+            && self.jev_model_val.trim() == "tev1"
+            && self.llm_url_val.trim() == "http://127.0.0.1:1337/v1";
+
+        let local_preset_button = if local_workstation_active {
+            Button::new("btn-preset-local-workstation")
+                .selected()
+                .label("Local Workstation (tev1 :11434 + Local LLM :1337)")
+        } else {
+            Button::new("btn-preset-local-workstation")
+                .label("Local Workstation (tev1 :11434 + Local LLM :1337)")
+        }
+        .on_click(cx.listener(|this, _, window, cx| {
+            this.apply_local_workstation_preset(window, cx);
+        }));
 
         // The protocol pick: the active choice uses Warm Phosphor fill,
         // matching `.inventory-filters` in the landing-page preview.
@@ -54,6 +70,12 @@ impl AntiBluffMainWindow {
             .flex()
             .flex_col()
             .w_full()
+            // ── Presets ────────────────────────────────────────────────
+            .child(
+                pane_group()
+                    .child(fields().child(self.choice_row("Preset", vec![local_preset_button]))),
+            )
+            .child(divider())
             // ── Jev ────────────────────────────────────────────────────
             .child(
                 pane_group()
