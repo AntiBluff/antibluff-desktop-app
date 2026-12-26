@@ -56,7 +56,8 @@ fn summarize_reports(reports: &[ScanReportDto], block_on_suspicious: bool) -> (u
 }
 
 /// `MALICIOUS_OR_CRITICAL=3 > SUSPICIOUS=2 > LOW_RISK=1`; `CLEAN` and `MARKED_SAFE` tie at 0.
-fn verdict_rank(verdict: &str) -> u8 {
+#[must_use]
+pub fn verdict_rank(verdict: &str) -> u8 {
     match verdict {
         "MALICIOUS_OR_CRITICAL" => 3,
         "SUSPICIOUS" => 2,

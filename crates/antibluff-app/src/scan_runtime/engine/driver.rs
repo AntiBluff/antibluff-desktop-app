@@ -17,6 +17,7 @@ use super::super::queue::{
     settle_head_job, split_head_job, split_registry_bundle,
 };
 use super::super::records::sync_item_records_of;
+use super::aggregate::SessionAccumulator;
 use super::batch::run_parallel_batch;
 use super::reporting::{mark_scan_failed, note_completed_job};
 use super::step::{Drive, drive_one};
@@ -57,8 +58,8 @@ pub(in crate::scan_runtime) fn wait_for_inventory(
 }
 
 /// Drive a persisted session's remaining jobs to completion on the calling thread and
-/// return the last successful job, recording every finished one onto the inventory, the
-/// activity log, and the recent list. Bails if the session id is already running.
+/// return the aggregated outcome across every job, recording each finished one onto the
+/// inventory, the activity log, and the recent list. Bails if the session id is already running.
 pub fn run_persisted_session_with<F>(
     state: &SharedAppState,
     mut session: PersistedScanSession,
@@ -77,14 +78,13 @@ where
     split_registry_bundle(&mut session);
     checkpoint_session(state, &session);
 
-    let mut last_ok: Option<ScanJobResponseDto> = None;
-    let mut last_err: Option<String> = None;
+    let mut accumulator = SessionAccumulator::new();
 
     while !session.remaining_jobs.is_empty() {
         if session.in_flight_job_id.is_none() {
             let width = parallel_fetch_width(&session.remaining_jobs);
             if width >= 2 {
-                run_parallel_batch(state, &mut session, width, &mut last_ok, &mut last_err);
+                run_parallel_batch(state, &mut session, width, &mut accumulator);
                 continue;
             }
         }
@@ -105,8 +105,7 @@ where
                 // A job the engine gave up on is a failure for the session too, so the
                 // "N failed" in the final banner matches the inventory's failed count.
                 settle_head_job(&mut session, job.status == "failed");
-                last_ok = Some(*job);
-                last_err = None;
+                accumulator.record_job(*job);
             }
             Drive::Failed(_) if grouped => {
                 split_head_job(&mut session);
@@ -118,7 +117,7 @@ where
                     sync_item_records_of(&mut guard, &targets);
                 }
                 settle_head_job(&mut session, true);
-                last_err = Some(message);
+                accumulator.record_failure(message);
             }
         }
         if let Ok(mut guard) = state.lock() {
@@ -128,9 +127,7 @@ where
     }
 
     if let Some(hold) = session.quarantine.as_ref() {
-        let allow = last_ok
-            .as_ref()
-            .is_some_and(|job| job.status == "completed" && job.allow_installation);
+        let allow = accumulator.allows_installation();
         crate::ext_watcher::settle_quarantine(hold, allow);
     }
 
@@ -153,12 +150,7 @@ where
     };
     finish_session(state, session.local_id, banner);
 
-    if let Some(job) = last_ok {
-        return Ok(job);
-    }
-    Err(anyhow::anyhow!(
-        last_err.unwrap_or_else(|| "Scan produced no result".to_string())
-    ))
+    accumulator.finish()
 }
 
 /// Remove the finished session, promote the next one to the card, and persist.

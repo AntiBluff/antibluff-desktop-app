@@ -8,6 +8,7 @@ use super::super::plumbing::persist_progress_soon;
 use super::super::progress::upsert_session;
 use super::super::queue::{run_registry_job, settle_head_job};
 use super::super::records::sync_item_records_of;
+use super::aggregate::SessionAccumulator;
 use super::reporting::{mark_scan_failed, note_completed_job};
 
 /// Download and scan `width` registry-only head jobs concurrently, settling each in order.
@@ -15,8 +16,7 @@ pub(super) fn run_parallel_batch(
     state: &SharedAppState,
     session: &mut PersistedScanSession,
     width: usize,
-    last_ok: &mut Option<ScanJobResponseDto>,
-    last_err: &mut Option<String>,
+    accumulator: &mut SessionAccumulator,
 ) {
     let batch: Vec<Vec<String>> = session.remaining_jobs.iter().take(width).cloned().collect();
     if let Ok(mut guard) = state.lock() {
@@ -51,8 +51,7 @@ pub(super) fn run_parallel_batch(
             Ok(mut job) => {
                 note_completed_job(state, &session.trigger_source, &targets, false, &mut job);
                 settle_head_job(session, job.status == "failed");
-                *last_ok = Some(job);
-                *last_err = None;
+                accumulator.record_job(job);
             }
             Err(message) => {
                 if let Ok(mut guard) = state.lock() {
@@ -61,7 +60,7 @@ pub(super) fn run_parallel_batch(
                     sync_item_records_of(&mut guard, &targets);
                 }
                 settle_head_job(session, true);
-                *last_err = Some(message);
+                accumulator.record_failure(message);
             }
         }
         if let Ok(mut guard) = state.lock() {

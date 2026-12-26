@@ -3,7 +3,9 @@
 //! requests, with the scan verdict gating the intercepted install.
 
 use crate::state::{SharedAppState, collect_all_findings, execute_remote_scan_blocking};
-use antibluff_ipc::{APP_NAME, DEFAULT_IPC_TCP_ADDR, IpcRequest, IpcResponseFrame};
+use antibluff_ipc::{
+    APP_NAME, DEFAULT_IPC_TCP_ADDR, IpcRequest, IpcResponseFrame, ScanJobResponseDto,
+};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::time::Duration;
@@ -135,62 +137,56 @@ fn handle_ipc_client(mut stream: TcpStream, state: SharedAppState) {
                 );
             });
 
-            match res {
-                Ok(job) if job.status != "failed" => {
-                    let verdict = job
-                        .overall_verdict
-                        .clone()
-                        .unwrap_or_else(|| "CLEAN".to_string());
-                    let findings = collect_all_findings(&job);
-                    let summary = format!(
-                        "{APP_NAME} scanned {} package(s) -> Verdict: {} (Risk Score: {}/100, {} findings)",
-                        job.reports.len(),
-                        verdict,
-                        job.max_risk_score,
-                        findings.len()
-                    );
-                    let _ = send_frame(
-                        &mut stream,
-                        &IpcResponseFrame::Decision {
-                            allow_installation: job.allow_installation,
-                            verdict,
-                            risk_score: job.max_risk_score,
-                            summary,
-                            findings,
-                        },
-                    );
-                }
-                Ok(job) => {
-                    let _ = send_frame(
-                        &mut stream,
-                        &IpcResponseFrame::Decision {
-                            allow_installation: false,
-                            verdict: "SCAN_ERROR".to_string(),
-                            risk_score: job.max_risk_score.max(100),
-                            summary: job.error_message.clone().unwrap_or_else(|| {
-                                format!("{APP_NAME} pre-install scan failed (fail-closed)")
-                            }),
-                            findings: Vec::new(),
-                        },
-                    );
-                }
-                Err(e) => {
-                    let _ = send_frame(
-                        &mut stream,
-                        &IpcResponseFrame::Decision {
-                            allow_installation: false,
-                            verdict: "SCAN_ERROR".to_string(),
-                            risk_score: 100,
-                            summary: format!(
-                                "{APP_NAME} pre-install scan did not complete (fail-closed): {}",
-                                e
-                            ),
-                            findings: Vec::new(),
-                        },
-                    );
-                }
+            let decision = decision_from_scan_result(res);
+            let _ = send_frame(&mut stream, &decision);
+        }
+    }
+}
+
+/// Turn an aggregated scan session outcome into a fail-closed IPC `Decision` frame.
+fn decision_from_scan_result(res: anyhow::Result<ScanJobResponseDto>) -> IpcResponseFrame {
+    match res {
+        Ok(job) if job.status != "failed" => {
+            let verdict = job
+                .overall_verdict
+                .clone()
+                .unwrap_or_else(|| "CLEAN".to_string());
+            let findings = collect_all_findings(&job);
+            let summary = format!(
+                "{APP_NAME} scanned {} package(s) -> Verdict: {} (Risk Score: {}/100, {} findings)",
+                job.reports.len(),
+                verdict,
+                job.max_risk_score,
+                findings.len()
+            );
+            IpcResponseFrame::Decision {
+                allow_installation: job.allow_installation,
+                verdict,
+                risk_score: job.max_risk_score,
+                summary,
+                findings,
             }
         }
+        Ok(job) => IpcResponseFrame::Decision {
+            allow_installation: false,
+            verdict: "SCAN_ERROR".to_string(),
+            risk_score: job.max_risk_score.max(100),
+            summary: job
+                .error_message
+                .clone()
+                .unwrap_or_else(|| format!("{APP_NAME} pre-install scan failed (fail-closed)")),
+            findings: collect_all_findings(&job),
+        },
+        Err(e) => IpcResponseFrame::Decision {
+            allow_installation: false,
+            verdict: "SCAN_ERROR".to_string(),
+            risk_score: 100,
+            summary: format!(
+                "{APP_NAME} pre-install scan did not complete (fail-closed): {}",
+                e
+            ),
+            findings: Vec::new(),
+        },
     }
 }
 
@@ -235,5 +231,90 @@ mod tests {
         drop(listener);
 
         assert!(!try_focus_instance_at(&addr));
+    }
+
+    #[test]
+    fn decision_from_failed_multi_target_job_fails_closed_and_keeps_findings() {
+        let mut job = antibluff_ipc::ScanJobResponseDto {
+            id: uuid::Uuid::new_v4(),
+            trigger_source: "cli_intercept:npm".to_string(),
+            targets: vec!["npm:bad@1.0.0".to_string(), "npm:missing@1.0.0".to_string()],
+            options: antibluff_ipc::ScanOptionsDto::default(),
+            status: "failed".to_string(),
+            current_stage: "complete".to_string(),
+            progress_pct: 100,
+            current_item: None,
+            overall_verdict: Some("MALICIOUS_OR_CRITICAL".to_string()),
+            max_risk_score: 92,
+            allow_installation: false,
+            reports: vec![antibluff_ipc::ScanReportDto {
+                scanned_at: chrono::Utc::now(),
+                resolved_name: "bad".to_string(),
+                resolved_version: "1.0.0".to_string(),
+                archive_sha256: "aa".repeat(32),
+                files_scanned: 1,
+                risk_score: 92,
+                verdict: "MALICIOUS_OR_CRITICAL".to_string(),
+                findings: vec![antibluff_ipc::FindingDto {
+                    rule_id: "AST-TAINT-RCE-001".to_string(),
+                    title: "Remote code execution".to_string(),
+                    description: String::new(),
+                    severity: "CRITICAL".to_string(),
+                    confidence: "High".to_string(),
+                    category: "rce".to_string(),
+                    engine: "static".to_string(),
+                    file_path: Some("install.js".to_string()),
+                    start_line: Some(1),
+                    end_line: None,
+                    evidence_snippet: None,
+                    cve_ids: Vec::new(),
+                    remediation: None,
+                }],
+                engine_version: "test".to_string(),
+                cache_hit: false,
+                usage: None,
+            }],
+            error_message: Some("package not found".to_string()),
+            created_at: chrono::Utc::now(),
+            completed_at: Some(chrono::Utc::now()),
+        };
+
+        let frame = decision_from_scan_result(Ok(job.clone()));
+        match frame {
+            IpcResponseFrame::Decision {
+                allow_installation,
+                verdict,
+                risk_score,
+                summary,
+                findings,
+            } => {
+                assert!(!allow_installation);
+                assert_eq!(verdict, "SCAN_ERROR");
+                assert_eq!(risk_score, 100);
+                assert_eq!(summary, "package not found");
+                assert_eq!(findings.len(), 1);
+            }
+            other => panic!("expected Decision frame, got {other:?}"),
+        }
+
+        // Completed aggregated job reports worst verdict and blocks installation.
+        job.status = "completed".to_string();
+        job.error_message = None;
+        let frame = decision_from_scan_result(Ok(job));
+        match frame {
+            IpcResponseFrame::Decision {
+                allow_installation,
+                verdict,
+                risk_score,
+                findings,
+                ..
+            } => {
+                assert!(!allow_installation);
+                assert_eq!(verdict, "MALICIOUS_OR_CRITICAL");
+                assert_eq!(risk_score, 92);
+                assert_eq!(findings.len(), 1);
+            }
+            other => panic!("expected Decision frame, got {other:?}"),
+        }
     }
 }

@@ -60,9 +60,10 @@ pub(crate) fn dedupe_scan_targets(targets: Vec<String>) -> Vec<String> {
         .collect()
 }
 
-/// Run `targets` synchronously on the calling thread — one job per target — and return the
-/// last finished job, streaming progress to `on_sse`. The scheduled audit and the shim's
-/// install check both block on the verdict; unlike a user scan, cache hits are allowed.
+/// Run `targets` synchronously on the calling thread, one job per target, and return the
+/// aggregated outcome across all targets while streaming progress to `on_sse`. The scheduled
+/// audit and the shim's install check both block on the verdict; unlike a user scan, cache
+/// hits are allowed.
 pub fn execute_remote_scan_blocking<F>(
     state: &SharedAppState,
     targets: Vec<String>,

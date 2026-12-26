@@ -49,7 +49,7 @@ pub use prices::{
 pub use safe_marks::{
     SafeMark, load_safe_marks, load_safe_marks_from, merge_safe_marks, primary_finding,
     reconcile_with_safe_marks, remove_safe_mark, safe_marks_contain, safe_marks_path,
-    upsert_safe_mark, verdict_allows, verdict_from_findings,
+    upsert_safe_mark, verdict_allows, verdict_from_findings, verdict_rank,
 };
 pub use scan::{
     FindingDto, ItemLocation, ModelUsageDto, ScanJobResponseDto, ScanOptionsDto, ScanReportDto,
