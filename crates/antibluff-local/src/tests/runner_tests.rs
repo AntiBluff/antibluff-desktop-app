@@ -151,3 +151,176 @@ fn placeholder_runner_reports_its_own_scan_failures() {
     assert_eq!(job.status, "failed");
     assert!(job.error_message.is_some());
 }
+
+fn spawn_mock_http_server(
+    status_line: &'static str,
+    body: String,
+    expected_requests: usize,
+) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback mock server");
+    let addr = listener.local_addr().expect("mock server addr");
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_bg = Arc::clone(&hits);
+    std::thread::spawn(move || {
+        for _ in 0..expected_requests {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            hits_bg.fetch_add(1, Ordering::SeqCst);
+            let mut buf = [0u8; 4096];
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+            let _ = stream.read(&mut buf);
+            let resp = format!(
+                "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+    (format!("http://{addr}"), hits)
+}
+
+#[test]
+fn format_probe_error_extracts_http_status_and_json_detail() {
+    assert_eq!(
+        crate::probes::format_probe_error(r#"HTTP 401: {"error":{"message":"invalid api key"}}"#),
+        "HTTP 401 Unauthorized: invalid api key"
+    );
+    assert_eq!(
+        crate::probes::format_probe_error("HTTP 503: "),
+        "HTTP 503 Service Unavailable"
+    );
+    assert_eq!(
+        crate::probes::format_http_status_error(404, r#"{"detail":"model not found"}"#),
+        "HTTP 404 Not Found: model not found"
+    );
+}
+
+#[test]
+fn test_auditors_surfaces_http_status_errors_and_latency() {
+    let dir = tempfile::tempdir().unwrap();
+    let (jev_origin, jev_hits) = spawn_mock_http_server(
+        "401 Unauthorized",
+        r#"{"error":{"message":"invalid token"}}"#.to_string(),
+        4,
+    );
+    let (llm_origin, llm_hits) = spawn_mock_http_server(
+        "404 Not Found",
+        r#"{"error":{"message":"model missing"}}"#.to_string(),
+        4,
+    );
+    let settings = EngineSettings {
+        cache_dir: dir.path().to_path_buf(),
+        jev: JevSettings {
+            enabled: true,
+            protocol: "systemone".to_string(),
+            base_url: format!("{jev_origin}/v1/systemone"),
+            api_key: None,
+            model: "tev1".to_string(),
+            timeout_secs: 5,
+            round_timeout_secs: 5,
+            ..JevSettings::default()
+        },
+        llm: LlmSettings {
+            enabled: true,
+            base_url: format!("{llm_origin}/v1"),
+            api_key: Some("bad-key".to_string()),
+            model: "missing-model".to_string(),
+            timeout_secs: 5,
+            ..LlmSettings::default()
+        },
+        prompts: PromptSettings::default(),
+        skills: antibluff_skills::SkillCatalog::default(),
+    };
+    let runner = LocalRunner::new(settings).unwrap();
+    let probes = runner.test_auditors();
+    assert_eq!(probes.len(), 2);
+
+    let jev = &probes[0];
+    assert_eq!(jev.auditor, "Jev");
+    assert!(jev.configured);
+    assert!(!jev.ok);
+    assert!(
+        jev.message.contains("HTTP 401 Unauthorized: invalid token"),
+        "unexpected Jev error message: {}",
+        jev.message
+    );
+    assert!(jev_hits.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+
+    let llm = &probes[1];
+    assert_eq!(llm.auditor, "Generative LLM");
+    assert!(llm.configured);
+    assert!(!llm.ok);
+    assert!(
+        llm.message.contains("HTTP 404 Not Found: model missing"),
+        "unexpected LLM error message: {}",
+        llm.message
+    );
+    assert!(llm_hits.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+}
+
+#[test]
+fn test_auditors_reports_ok_and_usage_for_loopback_servers() {
+    let dir = tempfile::tempdir().unwrap();
+    let answers: serde_json::Map<String, serde_json::Value> =
+        antibluff_llm::jev::questions::QUESTIONS
+            .iter()
+            .map(|q| (q.id.to_string(), serde_json::json!({ "noul": 0.01 })))
+            .collect();
+    let jev_body = serde_json::json!({
+        "answers": answers,
+        "usage": { "input_tokens": 42, "output_tokens": 11 }
+    })
+    .to_string();
+    let llm_body = serde_json::json!({
+        "choices": [{
+            "message": {
+                "content": r#"{"verdicts":[{"slice_id":"probe","is_malicious_or_vulnerable":false,"classification":"benign","confidence":"high","title":"benign","description":"benign","remediation":"none"}]}"#
+            }
+        }],
+        "usage": { "prompt_tokens": 35, "completion_tokens": 18 }
+    })
+    .to_string();
+
+    let (jev_origin, _) = spawn_mock_http_server("200 OK", jev_body, 2);
+    let (llm_origin, _) = spawn_mock_http_server("200 OK", llm_body, 2);
+    let settings = EngineSettings {
+        cache_dir: dir.path().to_path_buf(),
+        jev: JevSettings {
+            enabled: true,
+            protocol: "systemone".to_string(),
+            base_url: format!("{jev_origin}/v1/systemone"),
+            api_key: None,
+            model: "tev1".to_string(),
+            timeout_secs: 5,
+            round_timeout_secs: 5,
+            ..JevSettings::default()
+        },
+        llm: LlmSettings {
+            enabled: true,
+            base_url: format!("{llm_origin}/v1"),
+            api_key: None,
+            model: "local-test-model".to_string(),
+            timeout_secs: 5,
+            ..LlmSettings::default()
+        },
+        prompts: PromptSettings::default(),
+        skills: antibluff_skills::SkillCatalog::default(),
+    };
+    let runner = LocalRunner::new(settings).unwrap();
+    let probes = runner.test_auditors();
+    assert_eq!(probes.len(), 2);
+    assert!(probes[0].ok, "Jev probe failed: {}", probes[0].message);
+    assert_eq!(probes[0].input_tokens, 42);
+    assert!(probes[1].ok, "LLM probe failed: {}", probes[1].message);
+    assert_eq!(probes[1].input_tokens, 35);
+}
