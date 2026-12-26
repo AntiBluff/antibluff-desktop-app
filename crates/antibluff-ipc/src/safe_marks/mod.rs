@@ -14,7 +14,7 @@ pub use store::{
     safe_marks_path, upsert_safe_mark,
 };
 pub use verdict::{
-    primary_finding, reconcile_with_safe_marks, verdict_allows, verdict_from_findings,
+    primary_finding, reconcile_with_safe_marks, verdict_allows, verdict_from_findings, verdict_rank,
 };
 
 use chrono::{DateTime, Utc};

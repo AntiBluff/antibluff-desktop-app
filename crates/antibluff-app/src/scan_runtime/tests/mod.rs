@@ -1,6 +1,7 @@
 //! Unit tests for the scan runtime: queue algebra, progress derivation, report
 //! application, and record persistence.
 
+mod aggregate;
 mod progress;
 mod queue;
 mod reporting;
