@@ -108,13 +108,13 @@ impl LocalRunner {
     }
 
     /// Probe the configured Stage-4 auditors with one tiny real request each, through the
-    /// exact code path scans use — the same request builder, client, replay cache and usage
-    /// accounting. Returns one entry per auditor: whether it is configured, whether the
-    /// probe answered, a human-readable line, and the tokens the probe spent (it is a real
-    /// request; the settings UI shows them so the spend stays honest).
+    /// exact code path scans use (same request builder, client, replay cache and usage
+    /// accounting). Returns one entry per auditor: whether it is configured, whether the
+    /// probe answered, per-auditor latency, a human-readable line, and the tokens spent.
     pub fn test_auditors(&self) -> Vec<AuditorProbe> {
-        let jev = self.runtime.block_on(test_jev(&self.pipeline));
-        let llm = self.runtime.block_on(test_llm(&self.pipeline));
+        let (jev, llm) = self
+            .runtime
+            .block_on(async { tokio::join!(test_jev(&self.pipeline), test_llm(&self.pipeline)) });
         vec![jev, llm]
     }
 
@@ -158,9 +158,14 @@ impl LocalRunner {
 /// auditors are recreated).
 static RUNNER: OnceLock<Mutex<Arc<LocalRunner>>> = OnceLock::new();
 
-/// (Re)build the process-wide runner from `settings`. Returns the previous runner so a
-/// rebuild while a scan is mid-flight keeps working until it finishes.
+/// Serializes concurrent `install_runner` calls so rapid settings saves or tests cannot
+/// install an older rebuild over a newer one.
+static INSTALL_LOCK: Mutex<()> = Mutex::new(());
+
+/// (Re)build the process-wide runner from `settings`. Returns the newly installed runner;
+/// any previous runner keeps serving in-flight scans until dropped.
 pub fn install_runner(settings: EngineSettings) -> Result<Arc<LocalRunner>> {
+    let _install_guard = INSTALL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let runner = Arc::new(LocalRunner::new(settings)?);
     let slot = RUNNER.get_or_init(|| Mutex::new(Arc::clone(&runner)));
     *slot.lock().unwrap_or_else(|e| e.into_inner()) = Arc::clone(&runner);

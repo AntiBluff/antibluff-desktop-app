@@ -14,6 +14,7 @@ pub(super) struct LiveUiStamp {
     /// The engine row and the settings switches follow the configured auditors.
     pub(super) stage4_jev: bool,
     pub(super) stage4_llm: bool,
+    pub(super) model_test_result: Option<String>,
     pub(super) audit_enabled: bool,
     pub(super) audit_minutes: u16,
     pub(super) audit_error: String,
@@ -182,6 +183,7 @@ pub(super) fn live_ui_stamp(state: &RuntimeAppState) -> LiveUiStamp {
         ext_guard: state.config.browser_ext_guard_enabled,
         stage4_jev: state.config.jev_settings.is_configured(),
         stage4_llm: state.config.llm_settings.is_configured(),
+        model_test_result: state.model_test_result.clone(),
         audit_enabled: state.config.scheduled_audit_enabled,
         audit_minutes: state.config.scheduled_audit_minutes,
         audit_error: state.audit_schedule_error.clone(),

@@ -133,3 +133,152 @@ fn a_fetch_needs_a_key_except_on_loopback() {
         fetch_key("https://api.openai.com/v1", &Some("sk-x".to_string()))
     );
 }
+
+#[test]
+fn format_probe_summary_shows_per_auditor_latency_and_errors() {
+    use super::probe::{format_latency_ms, format_probe_summary};
+    use antibluff_local::AuditorProbe;
+
+    assert_eq!(format_latency_ms(42), "42 ms");
+    assert_eq!(format_latency_ms(1_250), "1.2 s");
+
+    let summary = format_probe_summary(&[
+        AuditorProbe {
+            auditor: "Jev",
+            configured: true,
+            ok: true,
+            model: "tev1".to_string(),
+            message: "Answered".to_string(),
+            latency_ms: 85,
+            requests: 1,
+            input_tokens: 100,
+            output_tokens: 11,
+        },
+        AuditorProbe {
+            auditor: "Generative LLM",
+            configured: true,
+            ok: false,
+            model: "local-qwen".to_string(),
+            message: "HTTP 401 Unauthorized: invalid token".to_string(),
+            latency_ms: 1_400,
+            requests: 0,
+            input_tokens: 0,
+            output_tokens: 0,
+        },
+    ]);
+    assert_eq!(
+        summary,
+        "Jev OK (85 ms)  ·  Generative LLM failed (1.4 s): HTTP 401 Unauthorized: invalid token"
+    );
+}
+
+#[test]
+fn rebuild_and_test_connections_probes_newly_saved_settings_not_stale_runner() {
+    use super::probe::rebuild_and_test_connections_in;
+    use crate::state::RuntimeAppState;
+    use antibluff_ipc::{JevSettings, LlmSettings, PromptSettings};
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    fn spawn_server(status: &'static str, body: String) -> (String, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback server");
+        let addr = listener.local_addr().expect("server addr");
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&hits);
+        std::thread::spawn(move || {
+            for _ in 0..4 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                hits_bg.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 4096];
+                let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                let _ = stream.read(&mut buf);
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        (format!("http://{addr}"), hits)
+    }
+
+    let stale_cache = tempfile::tempdir().unwrap();
+    let fresh_cache = tempfile::tempdir().unwrap();
+
+    // Install an initial runner pointing at a stale endpoint (Server A).
+    let (stale_origin, stale_hits) = spawn_server(
+        "401 Unauthorized",
+        r#"{"error":{"message":"stale endpoint"}}"#.to_string(),
+    );
+    antibluff_local::install_runner(antibluff_local::EngineSettings {
+        cache_dir: stale_cache.path().to_path_buf(),
+        jev: JevSettings::default(),
+        llm: LlmSettings {
+            enabled: true,
+            base_url: format!("{stale_origin}/v1"),
+            api_key: Some("old-key".to_string()),
+            model: "old-model".to_string(),
+            timeout_secs: 5,
+            ..LlmSettings::default()
+        },
+        prompts: PromptSettings::default(),
+        skills: antibluff_skills::SkillCatalog::default(),
+    })
+    .expect("install stale runner");
+
+    // Configure state with a newly saved endpoint (Server B) returning 200 OK.
+    let fresh_body = serde_json::json!({
+        "choices": [{
+            "message": {
+                "content": r#"{"verdicts":[{"slice_id":"probe","is_malicious_or_vulnerable":false,"classification":"benign","confidence":"high","title":"benign","description":"benign","remediation":"none"}]}"#
+            }
+        }],
+        "usage": { "prompt_tokens": 20, "completion_tokens": 10 }
+    })
+    .to_string();
+    let (fresh_origin, fresh_hits) = spawn_server("200 OK", fresh_body);
+
+    let shared = RuntimeAppState::new();
+    {
+        let mut guard = shared.lock().unwrap();
+        guard.config.jev_settings.enabled = false;
+        guard.config.llm_settings = LlmSettings {
+            enabled: true,
+            base_url: format!("{fresh_origin}/v1"),
+            api_key: None,
+            model: "new-local-model".to_string(),
+            timeout_secs: 5,
+            ..LlmSettings::default()
+        };
+    }
+
+    rebuild_and_test_connections_in(&shared, Some(fresh_cache.path().to_path_buf()));
+
+    assert_eq!(
+        stale_hits.load(Ordering::SeqCst),
+        0,
+        "stale runner endpoint must never be probed after saving new settings"
+    );
+    assert!(
+        fresh_hits.load(Ordering::SeqCst) >= 1,
+        "newly saved endpoint must be probed"
+    );
+    let result = shared
+        .lock()
+        .unwrap()
+        .model_test_result
+        .clone()
+        .unwrap_or_default();
+    assert!(
+        result.contains("Jev off") && result.contains("Generative LLM OK ("),
+        "unexpected model_test_result: {result}"
+    );
+}

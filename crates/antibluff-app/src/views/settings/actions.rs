@@ -2,9 +2,12 @@
 
 use super::super::AntiBluffMainWindow;
 use super::catalog::{ModelSlot, start_model_fetch};
-use super::probe::test_connections;
+use super::probe::rebuild_and_test_connections;
+use crate::state::SharedAppState;
 use antibluff_ipc::{JevSettings, LlmSettings};
 use gpui_kit::{Context, Window};
+use std::path::PathBuf;
+use std::sync::Arc;
 
 impl AntiBluffMainWindow {
     /// Flips Jev on or off in the saved config, then rebuilds the engine.
@@ -118,8 +121,8 @@ impl AntiBluffMainWindow {
     }
 
     /// Write the form fields into the persisted settings (keeping the enabled flags and
-    /// the advanced knobs untouched), then rebuild the in-process engine.
-    pub(crate) fn save_model_settings(&mut self, cx: &mut Context<Self>) {
+    /// the advanced knobs untouched), warm the model dropdown catalogs, and save config.
+    fn persist_model_settings(&mut self) {
         let parse_f64 = |text: &str| {
             text.trim()
                 .parse::<f64>()
@@ -136,58 +139,62 @@ impl AntiBluffMainWindow {
                 .filter(|value| value.is_finite() && (0.0..=2.0).contains(value))
                 .unwrap_or(0.0)
         };
-        {
-            let Ok(mut guard) = self.state.lock() else {
-                return;
-            };
-            let jev = &mut guard.config.jev_settings;
-            jev.protocol = self.jev_protocol_val.trim().to_string();
-            jev.base_url = self.jev_url_val.trim().to_string();
-            jev.api_key = Some(self.jev_key_val.trim().to_string()).filter(|key| !key.is_empty());
-            jev.model = self.jev_model_val.trim().to_string();
-            // Only the chat protocol sends it; SystemOne ignores the value.
-            jev.temperature = parse_temperature(&self.jev_temp_val);
-            jev.price_per_mtok_in = parse_f64(&self.jev_price_in_val);
-            jev.price_per_mtok_out = parse_f64(&self.jev_price_out_val);
+        let Ok(mut guard) = self.state.lock() else {
+            return;
+        };
+        let jev = &mut guard.config.jev_settings;
+        jev.protocol = self.jev_protocol_val.trim().to_string();
+        jev.base_url = self.jev_url_val.trim().to_string();
+        jev.api_key = Some(self.jev_key_val.trim().to_string()).filter(|key| !key.is_empty());
+        jev.model = self.jev_model_val.trim().to_string();
+        // Only the chat protocol sends it; SystemOne ignores the value.
+        jev.temperature = parse_temperature(&self.jev_temp_val);
+        jev.price_per_mtok_in = parse_f64(&self.jev_price_in_val);
+        jev.price_per_mtok_out = parse_f64(&self.jev_price_out_val);
 
-            let llm = &mut guard.config.llm_settings;
-            llm.base_url = self.llm_url_val.trim().to_string();
-            llm.api_key = Some(self.llm_key_val.trim().to_string()).filter(|key| !key.is_empty());
-            llm.model = self.llm_model_val.trim().to_string();
-            llm.temperature = parse_temperature(&self.llm_temp_val);
-            llm.price_per_mtok_in = parse_f64(&self.llm_price_in_val);
-            llm.price_per_mtok_out = parse_f64(&self.llm_price_out_val);
+        let llm = &mut guard.config.llm_settings;
+        llm.base_url = self.llm_url_val.trim().to_string();
+        llm.api_key = Some(self.llm_key_val.trim().to_string()).filter(|key| !key.is_empty());
+        llm.model = self.llm_model_val.trim().to_string();
+        llm.temperature = parse_temperature(&self.llm_temp_val);
+        llm.price_per_mtok_in = parse_f64(&self.llm_price_in_val);
+        llm.price_per_mtok_out = parse_f64(&self.llm_price_out_val);
 
-            // The saved key is what the model dropdowns need: warm both lists
-            // so a dropdown is ready before it is ever opened. The listing
-            // routes come from the configured base and the Jev protocol — the
-            // SystemOne providers list at the parent of the `/systemone`
-            // route, chat endpoints at their own base.
-            let jev_key = Some(self.jev_key_val.clone()).filter(|key| !key.trim().is_empty());
-            let jev_protocol = self.jev_protocol_val.trim().to_string();
-            let catalog = ModelSlot::Jev.catalog(&mut guard);
-            start_model_fetch(
-                catalog,
-                &self.state,
-                ModelSlot::Jev,
-                &jev_protocol,
-                &self.jev_url_val,
-                &jev_key,
-                false,
-            );
-            let llm_key = Some(self.llm_key_val.clone()).filter(|key| !key.trim().is_empty());
-            let catalog = ModelSlot::Llm.catalog(&mut guard);
-            start_model_fetch(
-                catalog,
-                &self.state,
-                ModelSlot::Llm,
-                "",
-                &self.llm_url_val,
-                &llm_key,
-                false,
-            );
-            guard.save_config();
-        }
+        // The saved key is what the model dropdowns need: warm both lists
+        // so a dropdown is ready before it is ever opened. The listing
+        // routes come from the configured base and the Jev protocol:
+        // SystemOne providers list at the parent of the `/systemone`
+        // route, chat endpoints at their own base.
+        let jev_key = Some(self.jev_key_val.clone()).filter(|key| !key.trim().is_empty());
+        let jev_protocol = self.jev_protocol_val.trim().to_string();
+        let catalog = ModelSlot::Jev.catalog(&mut guard);
+        start_model_fetch(
+            catalog,
+            &self.state,
+            ModelSlot::Jev,
+            &jev_protocol,
+            &self.jev_url_val,
+            &jev_key,
+            false,
+        );
+        let llm_key = Some(self.llm_key_val.clone()).filter(|key| !key.trim().is_empty());
+        let catalog = ModelSlot::Llm.catalog(&mut guard);
+        start_model_fetch(
+            catalog,
+            &self.state,
+            ModelSlot::Llm,
+            "",
+            &self.llm_url_val,
+            &llm_key,
+            false,
+        );
+        guard.save_config();
+    }
+
+    /// Write the form fields into the persisted settings (keeping the enabled flags and
+    /// the advanced knobs untouched), then rebuild the in-process engine.
+    pub(crate) fn save_model_settings(&mut self, cx: &mut Context<Self>) {
+        self.persist_model_settings();
         self.apply_engine_settings(cx);
     }
 
@@ -197,42 +204,7 @@ impl AntiBluffMainWindow {
     fn apply_engine_settings(&mut self, cx: &mut Context<Self>) {
         let state = self.state.clone();
         std::thread::spawn(move || {
-            let (jev, llm, prompts, skills) = {
-                let Ok(guard) = state.lock() else {
-                    return;
-                };
-                (
-                    guard.config.jev_settings.clone(),
-                    guard.config.llm_settings.clone(),
-                    guard.config.prompt_settings.clone(),
-                    guard.config.skill_settings.clone(),
-                )
-            };
-            let banner =
-                match antibluff_local::install_runner(antibluff_local::EngineSettings::under_home(
-                    jev.clone(),
-                    llm.clone(),
-                    prompts,
-                    skills,
-                )) {
-                    Ok(_) => {
-                        let jev_state = if jev.is_configured() {
-                            "Jev on"
-                        } else {
-                            "Jev off"
-                        };
-                        let llm_state = if llm.is_configured() {
-                            "generative auditor on"
-                        } else {
-                            "generative auditor off"
-                        };
-                        format!("Audit models applied: {jev_state}, {llm_state}.")
-                    }
-                    Err(err) => format!("Failed to apply audit-model settings: {err:#}"),
-                };
-            if let Ok(mut guard) = state.lock() {
-                guard.status_banner = banner;
-            }
+            let _ = rebuild_engine_from_state(&state, None);
             crate::state::persist_runtime_async(&state);
         });
         // Drop the shield cache so the switches/chips re-read the config on the next render.
@@ -240,13 +212,61 @@ impl AntiBluffMainWindow {
         cx.notify();
     }
 
-    /// Save the form, then probe both auditors with one tiny real request each and report
-    /// the answer (and the tokens the probe itself spent — it lands in the ledger).
+    /// Save the form, rebuild and install the in-process runner, and then probe that
+    /// exact runner with one tiny real request per configured auditor.
     pub(crate) fn test_model_connections(&mut self, cx: &mut Context<Self>) {
-        self.save_model_settings(cx);
+        self.persist_model_settings();
+        self.shield_cache = None;
+        cx.notify();
         let state = self.state.clone();
         std::thread::spawn(move || {
-            test_connections(&state);
+            rebuild_and_test_connections(&state);
         });
     }
+}
+
+/// Snapshot the current persisted auditor/prompt/skill settings from `state`, rebuild
+/// and install the process-wide [`antibluff_local::LocalRunner`], update `status_banner`,
+/// and return the newly installed runner so callers can probe it without racing.
+pub(super) fn rebuild_engine_from_state(
+    state: &SharedAppState,
+    cache_dir_override: Option<PathBuf>,
+) -> Result<Arc<antibluff_local::LocalRunner>, String> {
+    let (jev, llm, prompts, skills) = {
+        let guard = state
+            .lock()
+            .map_err(|_| "failed to lock application state".to_string())?;
+        (
+            guard.config.jev_settings.clone(),
+            guard.config.llm_settings.clone(),
+            guard.config.prompt_settings.clone(),
+            guard.config.skill_settings.clone(),
+        )
+    };
+    let mut settings =
+        antibluff_local::EngineSettings::under_home(jev.clone(), llm.clone(), prompts, skills);
+    if let Some(cache_dir) = cache_dir_override {
+        settings.cache_dir = cache_dir;
+    }
+    let result = antibluff_local::install_runner(settings).map_err(|err| format!("{err:#}"));
+    let banner = match &result {
+        Ok(_) => {
+            let jev_state = if jev.is_configured() {
+                "Jev on"
+            } else {
+                "Jev off"
+            };
+            let llm_state = if llm.is_configured() {
+                "generative auditor on"
+            } else {
+                "generative auditor off"
+            };
+            format!("Audit models applied: {jev_state}, {llm_state}.")
+        }
+        Err(err) => format!("Failed to apply audit-model settings: {err}"),
+    };
+    if let Ok(mut guard) = state.lock() {
+        guard.status_banner = banner;
+    }
+    result
 }
