@@ -200,6 +200,12 @@ fn format_probe_error_extracts_http_status_and_json_detail() {
         "HTTP 503 Service Unavailable"
     );
     assert_eq!(
+        crate::probes::format_probe_error(
+            r#"HTTP 404 Not Found from http://127.0.0.1:1337/v1/chat/completions: {"error":{"message":"model missing"}}"#
+        ),
+        "HTTP 404 Not Found: model missing"
+    );
+    assert_eq!(
         crate::probes::format_http_status_error(404, r#"{"detail":"model not found"}"#),
         "HTTP 404 Not Found: model not found"
     );
@@ -265,7 +271,11 @@ fn test_auditors_surfaces_http_status_errors_and_latency() {
         "unexpected LLM error message: {}",
         llm.message
     );
-    assert!(llm_hits.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+    assert_eq!(
+        llm_hits.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "LLM failure should surface from a single live round-trip without a second diagnostic call"
+    );
 }
 
 #[test]
@@ -323,4 +333,138 @@ fn test_auditors_reports_ok_and_usage_for_loopback_servers() {
     assert_eq!(probes[0].input_tokens, 42);
     assert!(probes[1].ok, "LLM probe failed: {}", probes[1].message);
     assert_eq!(probes[1].input_tokens, 35);
+}
+
+fn spawn_sequence_http_server(
+    responses: Vec<(&'static str, String)>,
+) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback mock server");
+    let addr = listener.local_addr().expect("mock server addr");
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_bg = Arc::clone(&hits);
+    std::thread::spawn(move || {
+        for (status_line, body) in responses {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            hits_bg.fetch_add(1, Ordering::SeqCst);
+            let mut buf = [0u8; 4096];
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+            let _ = stream.read(&mut buf);
+            let resp = format!(
+                "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+    (format!("http://{addr}"), hits)
+}
+
+#[test]
+fn test_auditors_bypasses_replay_cache_on_repeated_probes() {
+    use std::sync::atomic::Ordering;
+
+    let dir = tempfile::tempdir().unwrap();
+    let answers: serde_json::Map<String, serde_json::Value> =
+        antibluff_llm::jev::questions::QUESTIONS
+            .iter()
+            .map(|q| (q.id.to_string(), serde_json::json!({ "noul": 0.01 })))
+            .collect();
+    let jev_ok = serde_json::json!({
+        "answers": answers,
+        "usage": { "input_tokens": 42, "output_tokens": 11 }
+    })
+    .to_string();
+    let llm_ok = serde_json::json!({
+        "choices": [{
+            "message": {
+                "content": r#"{"verdicts":[{"slice_id":"probe","is_malicious_or_vulnerable":false,"classification":"benign","confidence":"high","title":"benign","description":"benign","remediation":"none"}]}"#
+            }
+        }],
+        "usage": { "prompt_tokens": 35, "completion_tokens": 18 }
+    })
+    .to_string();
+
+    let (jev_origin, jev_hits) = spawn_sequence_http_server(vec![
+        ("200 OK", jev_ok),
+        (
+            "401 Unauthorized",
+            r#"{"error":{"message":"key revoked"}}"#.to_string(),
+        ),
+    ]);
+    let (llm_origin, llm_hits) = spawn_sequence_http_server(vec![
+        ("200 OK", llm_ok),
+        (
+            "401 Unauthorized",
+            r#"{"error":{"message":"key revoked"}}"#.to_string(),
+        ),
+    ]);
+    let settings = EngineSettings {
+        cache_dir: dir.path().to_path_buf(),
+        jev: JevSettings {
+            enabled: true,
+            protocol: "systemone".to_string(),
+            base_url: format!("{jev_origin}/v1/systemone"),
+            api_key: None,
+            model: "tev1".to_string(),
+            timeout_secs: 5,
+            round_timeout_secs: 5,
+            ..JevSettings::default()
+        },
+        llm: LlmSettings {
+            enabled: true,
+            base_url: format!("{llm_origin}/v1"),
+            api_key: None,
+            model: "local-test-model".to_string(),
+            timeout_secs: 5,
+            ..LlmSettings::default()
+        },
+        prompts: PromptSettings::default(),
+        skills: antibluff_skills::SkillCatalog::default(),
+    };
+    let runner = LocalRunner::new(settings).unwrap();
+
+    // First probe succeeds against both live servers.
+    let first = runner.test_auditors();
+    assert!(first[0].ok, "first Jev probe failed: {}", first[0].message);
+    assert!(first[1].ok, "first LLM probe failed: {}", first[1].message);
+    assert_eq!(jev_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(llm_hits.load(Ordering::SeqCst), 1);
+
+    // Second probe on the same runner must bypass replay caches and report 401.
+    let second = runner.test_auditors();
+    assert!(
+        !second[0].ok,
+        "second Jev probe should not return cached OK"
+    );
+    assert!(
+        second[0]
+            .message
+            .contains("HTTP 401 Unauthorized: key revoked"),
+        "unexpected Jev error: {}",
+        second[0].message
+    );
+    assert!(
+        !second[1].ok,
+        "second LLM probe should not return cached OK"
+    );
+    assert!(
+        second[1]
+            .message
+            .contains("HTTP 401 Unauthorized: key revoked"),
+        "unexpected LLM error: {}",
+        second[1].message
+    );
+    assert_eq!(jev_hits.load(Ordering::SeqCst), 2);
+    assert_eq!(llm_hits.load(Ordering::SeqCst), 2);
 }
