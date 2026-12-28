@@ -1,6 +1,6 @@
 //! Pre-install artifact staging so scans inspect the exact archive the package manager fetched.
 
-use antibluff_ipc::{APP_NAME, APP_NAME_SLUG};
+use antibluff_ipc::{APP_NAME, APP_NAME_SLUG, env_var};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -11,13 +11,17 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// downloaded artifact's path when the download worked, or the registry spec otherwise
 /// (the app then fetches that spec itself — still before any package code runs). Returns
 /// the staging directory to remove once the decision is in.
-pub(crate) fn stage_for_scan(tool: &str, specs: &[String]) -> (Vec<String>, Option<PathBuf>) {
+pub(crate) fn stage_for_scan(
+    tool: &str,
+    specs: &[String],
+    extra_args: &[String],
+) -> (Vec<String>, Option<PathBuf>) {
     let staging = std::env::temp_dir().join(format!(
         "{APP_NAME_SLUG}-install-check-{}-{}",
         std::process::id(),
         millis_now()
     ));
-    stage_for_scan_into(&staging, tool, specs)
+    stage_for_scan_into(&staging, tool, specs, extra_args)
 }
 
 /// [`stage_for_scan`] with an explicit staging directory, so tests can force a location
@@ -26,6 +30,7 @@ fn stage_for_scan_into(
     staging: &Path,
     tool: &str,
     specs: &[String],
+    extra_args: &[String],
 ) -> (Vec<String>, Option<PathBuf>) {
     let tool_lower = tool.to_ascii_lowercase();
     if fs::create_dir_all(staging).is_err() {
@@ -40,7 +45,7 @@ fn stage_for_scan_into(
         let local = if name.is_empty() {
             None
         } else {
-            stage_single_target(&tool_lower, name, staging)
+            stage_single_target(&tool_lower, name, staging, extra_args)
         };
 
         match local {
@@ -64,15 +69,55 @@ fn stage_for_scan_into(
     (staged, Some(staging.to_path_buf()))
 }
 
-fn stage_single_target(tool_lower: &str, name: &str, staging: &Path) -> Option<PathBuf> {
+fn stage_single_target(
+    tool_lower: &str,
+    name: &str,
+    staging: &Path,
+    extra_args: &[String],
+) -> Option<PathBuf> {
     match tool_lower {
-        "npm" | "yarn" | "pnpm" => pack_with_npm(name, staging),
-        "pip" | "pip3" => download_with_pip(tool_lower, name, staging),
-        "uv" => download_with_pip("pip3", name, staging)
-            .or_else(|| download_with_pip("pip", name, staging)),
+        "npm" | "yarn" | "pnpm" => pack_with_npm(name, staging, extra_args),
+        "pip" | "pip3" => download_with_pip(tool_lower, name, staging, extra_args),
+        "uv" => download_with_pip("pip3", name, staging, extra_args)
+            .or_else(|| download_with_pip("pip", name, staging, extra_args)),
         "brew" => fetch_with_brew(name),
         _ => None,
     }
+}
+
+/// Construct a child package-manager command with `ANTIBLUFF_BYPASS=1` so staging never
+/// recursively re-enters the shim on `PATH`.
+fn bypass_command(program: &str) -> Command {
+    let mut cmd = Command::new(program);
+    cmd.env(env_var("BYPASS"), "1");
+    cmd
+}
+
+/// Build the `npm pack` command used to stage a JS tarball without running lifecycle scripts.
+fn build_npm_pack_command(spec: &str, dir: &Path, extra_args: &[String]) -> Command {
+    let mut cmd = bypass_command("npm");
+    cmd.arg("pack").args(extra_args).arg(spec).current_dir(dir);
+    cmd
+}
+
+/// Build the `pip download` command used to stage a Python distribution without installing it.
+fn build_pip_download_command(pip: &str, spec: &str, dir: &Path, extra_args: &[String]) -> Command {
+    let mut cmd = bypass_command(pip);
+    cmd.args(["download", spec, "--no-deps", "-d"])
+        .arg(dir)
+        .args(extra_args)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    cmd
+}
+
+/// Build the `brew fetch` command used to stage a Homebrew bottle or source tarball.
+fn build_brew_fetch_command(formula: &str) -> Command {
+    let mut cmd = bypass_command("brew");
+    cmd.args(["fetch", formula])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    cmd
 }
 
 /// The registry name+version a spec's ecosystem prefix carries (`npm:lodash@4` -> `lodash@4`).
@@ -88,14 +133,14 @@ fn strip_eco_prefix(spec: &str) -> &str {
 /// `npm pack <spec>` downloads the tarball without extracting it or running any lifecycle
 /// script. Run inside `dir` so the tarball lands there; npm's own cacache is populated too,
 /// so the real install afterwards answers from cache.
-fn pack_with_npm(spec: &str, dir: &Path) -> Option<PathBuf> {
+fn pack_with_npm(spec: &str, dir: &Path, extra_args: &[String]) -> Option<PathBuf> {
     eprintln!("\x1b[2m[{APP_NAME}] npm pack {spec}…\x1b[0m");
-    let output = Command::new("npm")
-        .arg("pack")
-        .arg(spec)
-        .current_dir(dir)
+    let output = build_npm_pack_command(spec, dir, extra_args)
         .output()
         .ok()?;
+    if !output.status.success() {
+        return None;
+    }
     let stdout = String::from_utf8_lossy(&output.stdout);
     // The tarball filename is the last stdout line; warnings go to stderr.
     let tarball = stdout
@@ -109,13 +154,9 @@ fn pack_with_npm(spec: &str, dir: &Path) -> Option<PathBuf> {
 
 /// `pip download <spec> --no-deps -d <dir>` fetches only the named distribution — no
 /// dependencies, no install, no execution.
-fn download_with_pip(pip: &str, spec: &str, dir: &Path) -> Option<PathBuf> {
+fn download_with_pip(pip: &str, spec: &str, dir: &Path, extra_args: &[String]) -> Option<PathBuf> {
     eprintln!("\x1b[2m[{APP_NAME}] {pip} download {spec}…\x1b[0m");
-    let status = Command::new(pip)
-        .args(["download", spec, "--no-deps", "-d"])
-        .arg(dir)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
+    let status = build_pip_download_command(pip, spec, dir, extra_args)
         .status()
         .ok()?;
     if !status.success() {
@@ -130,13 +171,9 @@ fn download_with_pip(pip: &str, spec: &str, dir: &Path) -> Option<PathBuf> {
 /// `brew --cache`; those files belong to Homebrew and are never removed by us.
 fn fetch_with_brew(formula: &str) -> Option<PathBuf> {
     eprintln!("\x1b[2m[{APP_NAME}] brew fetch {formula}…\x1b[0m");
-    let _ = Command::new("brew")
-        .args(["fetch", formula])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+    let _ = build_brew_fetch_command(formula).status();
     for probe in [&["--cache", "--bottle"][..], &["--cache"][..]] {
-        let Ok(output) = Command::new("brew").args(probe).arg(formula).output() else {
+        let Ok(output) = bypass_command("brew").args(probe).arg(formula).output() else {
             continue;
         };
         let path = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
@@ -205,7 +242,7 @@ mod tests {
         ));
         fs::write(&block, b"").unwrap();
         let specs = vec!["npm:lodash@4.17.19".to_string()];
-        let (staged, dir) = stage_for_scan_into(&block, "npm", &specs);
+        let (staged, dir) = stage_for_scan_into(&block, "npm", &specs, &[]);
         assert_eq!(staged, specs, "every target falls back to its spec");
         assert!(dir.is_none());
         let _ = fs::remove_file(&block);
@@ -230,5 +267,93 @@ mod tests {
         let newest = latest_file_in(&dir).expect("a file exists");
         assert!(newest.ends_with("newer.whl"), "newest is {newest:?}");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn npm_pack_command_forwards_registry_flags_and_sets_bypass_env() {
+        let dir = Path::new("/tmp/antibluff-stage-npm");
+        let extra = vec![
+            "--registry".to_string(),
+            "https://npm.internal.example".to_string(),
+            "--userconfig".to_string(),
+            "/workspace/.npmrc.internal".to_string(),
+        ];
+        let cmd = build_npm_pack_command("@corp/ui@1.0.0", dir, &extra);
+
+        assert_eq!(cmd.get_program(), "npm");
+        let args: Vec<&std::ffi::OsStr> = cmd.get_args().collect();
+        assert_eq!(
+            args,
+            vec![
+                "pack",
+                "--registry",
+                "https://npm.internal.example",
+                "--userconfig",
+                "/workspace/.npmrc.internal",
+                "@corp/ui@1.0.0",
+            ]
+        );
+        assert_eq!(cmd.get_current_dir(), Some(dir));
+
+        let bypass_key = env_var("BYPASS");
+        let has_bypass = cmd.get_envs().any(|(k, v)| {
+            k == std::ffi::OsStr::new(&bypass_key) && v == Some(std::ffi::OsStr::new("1"))
+        });
+        assert!(has_bypass, "npm pack must set {bypass_key}=1");
+    }
+
+    #[test]
+    fn pip_download_command_forwards_index_flags_and_sets_bypass_env() {
+        let dir = Path::new("/tmp/antibluff-stage-pip");
+        let extra = vec![
+            "--index-url".to_string(),
+            "https://pypi.internal/simple".to_string(),
+            "--extra-index-url".to_string(),
+            "https://extra.internal/simple".to_string(),
+            "--trusted-host".to_string(),
+            "pypi.internal".to_string(),
+            "--no-index".to_string(),
+        ];
+        let cmd = build_pip_download_command("pip3", "private-pkg==1.0.0", dir, &extra);
+
+        assert_eq!(cmd.get_program(), "pip3");
+        let args: Vec<&std::ffi::OsStr> = cmd.get_args().collect();
+        assert_eq!(
+            args,
+            vec![
+                "download",
+                "private-pkg==1.0.0",
+                "--no-deps",
+                "-d",
+                "/tmp/antibluff-stage-pip",
+                "--index-url",
+                "https://pypi.internal/simple",
+                "--extra-index-url",
+                "https://extra.internal/simple",
+                "--trusted-host",
+                "pypi.internal",
+                "--no-index",
+            ]
+        );
+
+        let bypass_key = env_var("BYPASS");
+        let has_bypass = cmd.get_envs().any(|(k, v)| {
+            k == std::ffi::OsStr::new(&bypass_key) && v == Some(std::ffi::OsStr::new("1"))
+        });
+        assert!(has_bypass, "pip download must set {bypass_key}=1");
+    }
+
+    #[test]
+    fn brew_fetch_command_sets_bypass_env() {
+        let cmd = build_brew_fetch_command("jq");
+        assert_eq!(cmd.get_program(), "brew");
+        let args: Vec<&std::ffi::OsStr> = cmd.get_args().collect();
+        assert_eq!(args, vec!["fetch", "jq"]);
+
+        let bypass_key = env_var("BYPASS");
+        let has_bypass = cmd.get_envs().any(|(k, v)| {
+            k == std::ffi::OsStr::new(&bypass_key) && v == Some(std::ffi::OsStr::new("1"))
+        });
+        assert!(has_bypass, "brew fetch must set {bypass_key}=1");
     }
 }

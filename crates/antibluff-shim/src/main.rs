@@ -40,19 +40,20 @@ fn run_shim() -> Result<i32> {
     }
 
     let cwd = env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let install_targets = targets::extract_install_targets(&invoked_name, &user_args, &cwd);
+    let plan = targets::extract_install_plan(&invoked_name, &user_args, &cwd);
 
-    if !install_targets.is_empty() {
+    if !plan.targets.is_empty() {
         eprintln!(
             "\x1b[36;1m[{APP_NAME}]\x1b[0m Intercepted `{invoked_name}` installation of {} target(s): {}",
-            install_targets.len(),
-            install_targets.join(", ")
+            plan.targets.len(),
+            plan.targets.join(", ")
         );
 
         // Fetch each target with the package manager itself — download only, no extraction,
         // no lifecycle scripts — and scan what landed on disk. The real install below then
         // takes its copy from the same package-manager cache.
-        let (scan_targets, staging_dir) = staging::stage_for_scan(&invoked_name, &install_targets);
+        let (scan_targets, staging_dir) =
+            staging::stage_for_scan(&invoked_name, &plan.targets, &plan.staging_args);
 
         let allowed = ipc_client::request_pre_install_scan(
             &invoked_name,
