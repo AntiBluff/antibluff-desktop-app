@@ -1,14 +1,14 @@
 //! Live connection probes for the configured Stage-4 auditors.
 
 use std::collections::BTreeMap;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use antibluff_core::{
     ArtifactFile, Ecosystem, ExtractedArtifact, FileKind, SuspiciousSlice, TargetSpec,
 };
 use antibluff_engine::ScanPipeline;
-use antibluff_ipc::{APP_NAME_SLUG, is_local_endpoint};
-use serde_json::{Value, json};
+use antibluff_ipc::APP_NAME_SLUG;
+use serde_json::Value;
 
 /// The result of one auditor's connection probe.
 #[derive(Debug, Clone)]
@@ -85,7 +85,7 @@ pub(crate) async fn test_jev(pipeline: &ScanPipeline) -> AuditorProbe {
         swept: false,
     };
     let started = Instant::now();
-    let round = jev.audit_units(&package, &[unit]).await;
+    let round = jev.audit_units_live(&package, &[unit]).await;
     let latency_ms = started.elapsed().as_millis() as u64;
     let ok = round.failed_requests == 0 && round.first_error.is_none();
     AuditorProbe {
@@ -137,7 +137,7 @@ pub(crate) async fn test_llm(pipeline: &ScanPipeline) -> AuditorProbe {
     };
     let started = Instant::now();
     let outcome = llm
-        .audit_slices_detailed(
+        .audit_slices_detailed_live(
             Ecosystem::Npm,
             &format!("{APP_NAME_SLUG}-connection-test"),
             "1.0.0",
@@ -159,7 +159,11 @@ pub(crate) async fn test_llm(pipeline: &ScanPipeline) -> AuditorProbe {
                 .count()
         )
     } else {
-        diagnose_llm_failure(llm.config()).await
+        outcome
+            .last_error
+            .as_deref()
+            .map(format_probe_error)
+            .unwrap_or_else(|| "The probe request failed.".to_string())
     };
     AuditorProbe {
         auditor: "Generative LLM",
@@ -224,72 +228,41 @@ pub(crate) fn format_http_status_error(status: u16, body: &str) -> String {
     }
 }
 
-/// Normalize a raw auditor error string (such as `"HTTP 401: {...}"`) into a concise UI message.
+/// Normalize a raw auditor error string (such as `"HTTP 401: {...}"` or
+/// `"HTTP 404 Not Found from http://.../v1/chat/completions: {...}"`) into a concise UI message.
 pub(crate) fn format_probe_error(raw: &str) -> String {
     let trimmed = raw.trim();
     if let Some(rest) = trimmed.strip_prefix("HTTP ") {
-        let (code_str, body) = match rest.split_once(':') {
-            Some((left, right)) => (left.trim(), right.trim()),
-            None => (rest.trim(), ""),
-        };
-        if let Ok(status) = code_str.parse::<u16>() {
+        let code_end = rest
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(rest.len());
+        if let Ok(status) = rest[..code_end].parse::<u16>() {
+            let after_code = &rest[code_end..];
+            let body = if let Some((_, after_from)) = after_code.split_once(" from ") {
+                after_from
+                    .split_once(": ")
+                    .map(|(_, b)| b.trim())
+                    .unwrap_or("")
+            } else {
+                after_code
+                    .split_once(':')
+                    .map(|(_, b)| b.trim())
+                    .unwrap_or("")
+            };
             return format_http_status_error(status, body);
         }
     }
+    if trimmed.starts_with("Failed to parse LLM JSON response") {
+        return "HTTP 200 but response was not valid audit JSON (check model compatibility)."
+            .to_string();
+    }
+    if trimmed.starts_with("Request timed out") {
+        return "Request timed out.".to_string();
+    }
+    if trimmed.starts_with("Connection failed (endpoint unreachable)") {
+        return "Connection failed (endpoint unreachable).".to_string();
+    }
     truncate_single_line(trimmed, 160)
-}
-
-/// Run a minimal diagnostic chat-completions request when `LlmAuditor::audit_slices_detailed`
-/// fails, so the Settings UI surfaces the exact HTTP status code or transport error.
-async fn diagnose_llm_failure(config: &antibluff_llm::LlmConfig) -> String {
-    let mut builder =
-        reqwest::Client::builder().timeout(Duration::from_secs(config.timeout_secs.clamp(1, 10)));
-    if is_local_endpoint(&config.base_url) {
-        builder = builder.no_proxy();
-    }
-    let client = match builder.build() {
-        Ok(client) => client,
-        Err(err) => {
-            return format!(
-                "HTTP client error: {}",
-                truncate_single_line(&err.to_string(), 120)
-            );
-        }
-    };
-    let mut req = client.post(&config.base_url).json(&json!({
-        "model": config.model,
-        "messages": [{"role": "user", "content": "ping"}],
-        "max_tokens": 1,
-    }));
-    if let Some(key) = config
-        .api_key
-        .as_deref()
-        .map(str::trim)
-        .filter(|k| !k.is_empty())
-    {
-        req = req.bearer_auth(key);
-    }
-    match req.send().await {
-        Ok(resp) => {
-            let status = resp.status().as_u16();
-            let body = resp.text().await.unwrap_or_default();
-            if (200..300).contains(&status) {
-                "HTTP 200 but response was not valid audit JSON (check model compatibility)."
-                    .to_string()
-            } else {
-                format_http_status_error(status, &body)
-            }
-        }
-        Err(err) => {
-            if err.is_timeout() {
-                "Request timed out.".to_string()
-            } else if err.is_connect() {
-                "Connection failed (endpoint unreachable).".to_string()
-            } else {
-                truncate_single_line(&err.to_string(), 160)
-            }
-        }
-    }
 }
 
 /// A synthetic one-file artifact for the probes' project context.

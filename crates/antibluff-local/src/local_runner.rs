@@ -107,9 +107,9 @@ impl LocalRunner {
             .collect()
     }
 
-    /// Probe the configured Stage-4 auditors with one tiny real request each, through the
-    /// exact code path scans use (same request builder, client, replay cache and usage
-    /// accounting). Returns one entry per auditor: whether it is configured, whether the
+    /// Probe the configured Stage-4 auditors with one tiny live request each, through the
+    /// same request builder, client, and usage accounting scans use while bypassing the
+    /// replay cache. Returns one entry per auditor: whether it is configured, whether the
     /// probe answered, per-auditor latency, a human-readable line, and the tokens spent.
     pub fn test_auditors(&self) -> Vec<AuditorProbe> {
         let (jev, llm) = self
