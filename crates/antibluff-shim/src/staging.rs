@@ -32,6 +32,13 @@ fn stage_for_scan_into(
     specs: &[String],
     extra_args: &[String],
 ) -> (Vec<String>, Option<PathBuf>) {
+    if specs.iter().all(|spec| is_local_scan_target(spec)) {
+        for spec in specs {
+            eprintln!("\x1b[36;1m[{APP_NAME}]\x1b[0m Using local target for inspection: {spec}");
+        }
+        return (specs.to_vec(), None);
+    }
+
     let tool_lower = tool.to_ascii_lowercase();
     if fs::create_dir_all(staging).is_err() {
         // Without a staging directory the package manager cannot download for us; every
@@ -41,6 +48,12 @@ fn stage_for_scan_into(
 
     let mut staged = Vec::with_capacity(specs.len());
     for spec in specs {
+        if is_local_scan_target(spec) {
+            eprintln!("\x1b[36;1m[{APP_NAME}]\x1b[0m Using local target for inspection: {spec}");
+            staged.push(spec.clone());
+            continue;
+        }
+
         let name = strip_eco_prefix(spec);
         let local = if name.is_empty() {
             None
@@ -67,6 +80,25 @@ fn stage_for_scan_into(
     }
 
     (staged, Some(staging.to_path_buf()))
+}
+
+/// Whether `spec` is already a resolved local filesystem path (directory or archive) rather
+/// than an ecosystem-prefixed registry target (`npm:`, `pypi:`, `pip:`, `brew:`, `homebrew:`).
+fn is_local_scan_target(spec: &str) -> bool {
+    let has_eco_prefix = spec.starts_with("npm:")
+        || spec.starts_with("pypi:")
+        || spec.starts_with("pip:")
+        || spec.starts_with("brew:")
+        || spec.starts_with("homebrew:");
+    if has_eco_prefix {
+        return false;
+    }
+    Path::new(spec).is_absolute()
+        || matches!(spec, "." | "..")
+        || spec.starts_with("./")
+        || spec.starts_with("../")
+        || spec.starts_with("~/")
+        || Path::new(spec).exists()
 }
 
 fn stage_single_target(
@@ -355,5 +387,33 @@ mod tests {
             k == std::ffi::OsStr::new(&bypass_key) && v == Some(std::ffi::OsStr::new("1"))
         });
         assert!(has_bypass, "brew fetch must set {bypass_key}=1");
+    }
+
+    #[test]
+    fn local_targets_pass_through_without_creating_staging_dir() {
+        let staging = std::env::temp_dir().join(format!(
+            "{APP_NAME_SLUG}-local-passthrough-{}-{}",
+            std::process::id(),
+            millis_now()
+        ));
+        let specs = vec![
+            "/workspace/app/local-pkg".to_string(),
+            "/workspace/app/dist/pkg-1.0.0.whl".to_string(),
+        ];
+
+        let (staged, dir) = stage_for_scan_into(&staging, "npm", &specs, &[]);
+        assert_eq!(staged, specs);
+        assert!(
+            dir.is_none(),
+            "all-local targets should not create a temporary staging directory"
+        );
+        assert!(
+            !staging.exists(),
+            "staging directory should never be created for all-local targets"
+        );
+        assert!(is_local_scan_target("/workspace/app/local-pkg"));
+        assert!(is_local_scan_target("./pkg"));
+        assert!(!is_local_scan_target("npm:lodash@4.17.19"));
+        assert!(!is_local_scan_target("pypi:requests==2.31.0"));
     }
 }

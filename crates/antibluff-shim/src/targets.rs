@@ -2,7 +2,7 @@
 
 use serde_json::Value;
 use std::fs;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 
 const MAX_PACKAGE_JSON_ENTRIES: usize = 25;
 const MAX_REQUIREMENTS_LINES: usize = 35;
@@ -19,10 +19,17 @@ pub(crate) struct InstallPlan {
 pub(crate) fn extract_install_plan(tool: &str, args: &[String], cwd: &Path) -> InstallPlan {
     let tool_lower = tool.to_ascii_lowercase();
     let positional = extract_positional_args(&tool_lower, args);
+    let project_dir = extract_project_dir(&tool_lower, args, cwd);
 
     let (targets, mut staging_args) = match tool_lower.as_str() {
-        "npm" | "pnpm" => (extract_npm_targets(&positional, cwd), Vec::new()),
-        "yarn" => (extract_yarn_targets(&positional, cwd), Vec::new()),
+        "npm" | "pnpm" => (
+            extract_npm_targets(&positional, &project_dir, cwd),
+            Vec::new(),
+        ),
+        "yarn" => (
+            extract_yarn_targets(&positional, &project_dir, cwd),
+            Vec::new(),
+        ),
         "pip" | "pip3" => extract_pip_plan(args, &positional, cwd),
         "uv" => extract_uv_plan(args, &positional, cwd),
         "brew" => (extract_brew_targets(&positional), Vec::new()),
@@ -34,6 +41,10 @@ pub(crate) fn extract_install_plan(tool: &str, args: &[String], cwd: &Path) -> I
     }
 
     staging_args.extend(extract_staging_args(&tool_lower, args, cwd));
+    if matches!(tool_lower.as_str(), "npm" | "pnpm" | "yarn") {
+        inherit_project_npmrc(&mut staging_args, &project_dir);
+    }
+
     InstallPlan {
         targets,
         staging_args,
@@ -142,7 +153,9 @@ fn flag_takes_value(tool_lower: &str, flag: &str) -> bool {
         ),
         "pip" | "pip3" => matches!(
             flag,
-            "-i" | "--index-url"
+            "-e" | "--editable"
+                | "-i"
+                | "--index-url"
                 | "--extra-index-url"
                 | "-f"
                 | "--find-links"
@@ -182,7 +195,9 @@ fn flag_takes_value(tool_lower: &str, flag: &str) -> bool {
         ),
         "uv" => matches!(
             flag,
-            "-i" | "--index-url"
+            "-e" | "--editable"
+                | "-i"
+                | "--index-url"
                 | "--default-index"
                 | "--extra-index-url"
                 | "--index"
@@ -231,27 +246,27 @@ fn flag_takes_value(tool_lower: &str, flag: &str) -> bool {
     }
 }
 
-fn extract_npm_targets(positional: &[&str], cwd: &Path) -> Vec<String> {
+fn extract_npm_targets(positional: &[&str], project_dir: &Path, cwd: &Path) -> Vec<String> {
     let Some(&sub) = positional.first() else {
         return Vec::new();
     };
     if !matches!(sub, "install" | "i" | "add" | "ci") {
         return Vec::new();
     }
-    let pkg_args = prefixed_targets("npm", &positional[1..]);
+    let pkg_args = normalize_targets("npm", &positional[1..], project_dir, cwd);
     if !pkg_args.is_empty() {
         return pkg_args;
     }
-    read_package_json_targets(&cwd.join("package.json"))
+    read_package_json_targets(&project_dir.join("package.json"))
 }
 
-fn extract_yarn_targets(positional: &[&str], cwd: &Path) -> Vec<String> {
+fn extract_yarn_targets(positional: &[&str], project_dir: &Path, cwd: &Path) -> Vec<String> {
     let Some(&sub) = positional.first() else {
-        return read_package_json_targets(&cwd.join("package.json"));
+        return read_package_json_targets(&project_dir.join("package.json"));
     };
     match sub {
-        "add" => prefixed_targets("npm", &positional[1..]),
-        "install" => read_package_json_targets(&cwd.join("package.json")),
+        "add" => normalize_targets("npm", &positional[1..], project_dir, cwd),
+        "install" => read_package_json_targets(&project_dir.join("package.json")),
         _ => Vec::new(),
     }
 }
@@ -268,7 +283,8 @@ fn extract_pip_plan(
         return (Vec::new(), Vec::new());
     }
     let (mut targets, req_flags) = collect_requirement_file_plan(args, cwd);
-    targets.extend(prefixed_targets("pypi", &positional[1..]));
+    targets.extend(collect_editable_targets("pip", args, cwd));
+    targets.extend(normalize_targets("pypi", &positional[1..], cwd, cwd));
     (targets, req_flags)
 }
 
@@ -276,10 +292,15 @@ fn extract_uv_plan(args: &[String], positional: &[&str], cwd: &Path) -> (Vec<Str
     match positional {
         ["pip", "install", rest @ ..] => {
             let (mut targets, req_flags) = collect_requirement_file_plan(args, cwd);
-            targets.extend(prefixed_targets("pypi", rest));
+            targets.extend(collect_editable_targets("uv", args, cwd));
+            targets.extend(normalize_targets("pypi", rest, cwd, cwd));
             (targets, req_flags)
         }
-        ["add", rest @ ..] => (prefixed_targets("pypi", rest), Vec::new()),
+        ["add", rest @ ..] => {
+            let mut targets = collect_editable_targets("uv", args, cwd);
+            targets.extend(normalize_targets("pypi", rest, cwd, cwd));
+            (targets, Vec::new())
+        }
         _ => (Vec::new(), Vec::new()),
     }
 }
@@ -331,6 +352,294 @@ fn prefixed_targets(prefix: &str, items: &[&str]) -> Vec<String> {
         .collect()
 }
 
+/// Normalize explicit install targets, resolving local filesystem paths and archives directly
+/// instead of adding an ecosystem registry prefix.
+fn normalize_targets(prefix: &str, items: &[&str], project_dir: &Path, cwd: &Path) -> Vec<String> {
+    items
+        .iter()
+        .map(|item| normalize_single_target(prefix, item, project_dir, cwd))
+        .collect()
+}
+
+fn normalize_single_target(prefix: &str, item: &str, project_dir: &Path, cwd: &Path) -> String {
+    if let Some(local) = resolve_local_target(prefix, item, project_dir, cwd) {
+        local
+    } else {
+        format!("{prefix}:{item}")
+    }
+}
+
+/// Extract `-e <path>`, `--editable <path>`, `--editable=<path>`, and `-e<path>` targets for
+/// `pip`/`pip3`/`uv`.
+fn collect_editable_targets(tool_lower: &str, args: &[String], cwd: &Path) -> Vec<String> {
+    let mut targets = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--" {
+            break;
+        }
+        if matches!(arg, "-e" | "--editable") {
+            if let Some(val) = args.get(i + 1)
+                && !val.is_empty()
+            {
+                targets.push(resolve_editable_target(val, cwd));
+            }
+            i += 2;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--editable=") {
+            if !val.is_empty() {
+                targets.push(resolve_editable_target(val, cwd));
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("-e")
+            && !val.is_empty()
+            && !val.starts_with('-')
+        {
+            targets.push(resolve_editable_target(val, cwd));
+            i += 1;
+            continue;
+        }
+        if arg.starts_with('-')
+            && arg.len() > 1
+            && !arg.contains('=')
+            && flag_takes_value(tool_lower, arg)
+        {
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    targets
+}
+
+fn resolve_editable_target(raw: &str, base_dir: &Path) -> String {
+    let trimmed = strip_python_extras(raw.trim());
+    if is_remote_url_or_vcs(trimmed) {
+        format!("pypi:{}", raw.trim())
+    } else if let Some(file_path) = strip_file_url_prefix(trimmed) {
+        resolve_normalized_path(base_dir, file_path)
+    } else {
+        resolve_normalized_path(base_dir, trimmed)
+    }
+}
+
+/// Detect whether `item` refers to a local filesystem directory or archive rather than a
+/// registry package spec, returning its resolved path when it does.
+fn resolve_local_target(
+    prefix: &str,
+    item: &str,
+    project_dir: &Path,
+    cwd: &Path,
+) -> Option<String> {
+    let trimmed = item.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let candidate = if prefix == "pypi" {
+        strip_python_extras(trimmed)
+    } else {
+        trimmed
+    };
+
+    if let Some(file_path) = strip_file_url_prefix(candidate) {
+        return Some(resolve_local_against_dirs(file_path, project_dir, cwd));
+    }
+
+    if is_remote_url_or_vcs(candidate) {
+        return None;
+    }
+
+    let explicit_local = matches!(candidate, "." | "..")
+        || candidate.starts_with("./")
+        || candidate.starts_with("../")
+        || candidate.starts_with(".\\")
+        || candidate.starts_with("..\\")
+        || candidate.starts_with('/')
+        || candidate.starts_with("~/")
+        || is_local_archive_name(prefix, candidate);
+
+    if explicit_local {
+        return Some(resolve_local_against_dirs(candidate, project_dir, cwd));
+    }
+
+    // Bare relative directory/file names (e.g. `local_pkg` or `dist/pkg`) only count as local
+    // targets when they actually exist on disk and are not npm `@scope/name` specs.
+    if !candidate.starts_with('@') {
+        let from_cwd = cwd.join(candidate);
+        if from_cwd.exists() {
+            return Some(normalize_path(&from_cwd).display().to_string());
+        }
+        if project_dir != cwd {
+            let from_project = project_dir.join(candidate);
+            if from_project.exists() {
+                return Some(normalize_path(&from_project).display().to_string());
+            }
+        }
+    }
+
+    None
+}
+
+fn resolve_local_against_dirs(raw_path: &str, project_dir: &Path, cwd: &Path) -> String {
+    if Path::new(raw_path).is_absolute() || raw_path.starts_with("~/") {
+        return resolve_normalized_path(cwd, raw_path);
+    }
+    let from_cwd = cwd.join(raw_path);
+    if project_dir != cwd && !from_cwd.exists() {
+        let from_project = project_dir.join(raw_path);
+        if from_project.exists() {
+            return normalize_path(&from_project).display().to_string();
+        }
+    }
+    normalize_path(&from_cwd).display().to_string()
+}
+
+fn is_local_archive_name(prefix: &str, candidate: &str) -> bool {
+    let lower = candidate.to_ascii_lowercase();
+    match prefix {
+        "npm" => lower.ends_with(".tgz") || lower.ends_with(".tar.gz") || lower.ends_with(".tar"),
+        "pypi" => {
+            lower.ends_with(".whl")
+                || lower.ends_with(".tar.gz")
+                || lower.ends_with(".tgz")
+                || lower.ends_with(".zip")
+        }
+        _ => false,
+    }
+}
+
+fn is_remote_url_or_vcs(value: &str) -> bool {
+    value.contains("://")
+        || value.starts_with("git+")
+        || value.starts_with("hg+")
+        || value.starts_with("svn+")
+        || value.starts_with("bzr+")
+}
+
+fn strip_file_url_prefix(value: &str) -> Option<&str> {
+    if let Some(rest) = value.strip_prefix("file://") {
+        Some(rest)
+    } else {
+        value.strip_prefix("file:")
+    }
+}
+
+/// Strip PEP 508 extras suffix (`./pkg[dev,test]` -> `./pkg`) from a Python target string.
+fn strip_python_extras(value: &str) -> &str {
+    if let Some(open) = value.find('[')
+        && value.ends_with(']')
+    {
+        &value[..open]
+    } else {
+        value
+    }
+}
+
+/// Resolve a project directory override (`--prefix`, `-C`, `--dir` for npm/pnpm; `--cwd` for yarn).
+fn extract_project_dir(tool_lower: &str, args: &[String], cwd: &Path) -> PathBuf {
+    let mut project_dir = cwd.to_path_buf();
+    let mut i = 0;
+
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if arg == "--" {
+            break;
+        }
+        if !arg.starts_with('-') || arg.len() <= 1 {
+            i += 1;
+            continue;
+        }
+
+        let (flag, inline_val) = match arg.split_once('=') {
+            Some((f, v)) => (f, Some(v)),
+            None => (arg, None),
+        };
+
+        let is_dir_flag = match tool_lower {
+            "npm" | "pnpm" => matches!(flag, "--prefix" | "-C" | "--dir"),
+            "yarn" => flag == "--cwd",
+            _ => false,
+        };
+
+        if is_dir_flag {
+            let val = inline_val
+                .or_else(|| args.get(i + 1).map(String::as_str))
+                .filter(|v| !v.is_empty());
+            if let Some(dir) = val {
+                let path = Path::new(dir);
+                project_dir = if path.is_absolute() {
+                    normalize_path(path)
+                } else {
+                    normalize_path(&cwd.join(path))
+                };
+            }
+            i += if inline_val.is_some() { 1 } else { 2 };
+            continue;
+        }
+
+        if inline_val.is_none() && flag_takes_value(tool_lower, flag) {
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+
+    project_dir
+}
+
+/// Inherit `<project_dir>/.npmrc` via `--userconfig` when the caller did not pass an explicit
+/// `--userconfig` flag, so `npm pack` running in `/tmp` still sees project registries and tokens.
+fn inherit_project_npmrc(staging_args: &mut Vec<String>, project_dir: &Path) {
+    if staging_args.iter().any(|arg| arg == "--userconfig") {
+        return;
+    }
+    let npmrc = project_dir.join(".npmrc");
+    if npmrc.is_file() {
+        staging_args.push("--userconfig".to_string());
+        staging_args.push(npmrc.display().to_string());
+    }
+}
+
+fn resolve_normalized_path(base_dir: &Path, value: &str) -> String {
+    if value.starts_with("~/") {
+        return value.to_string();
+    }
+    let path = Path::new(value);
+    if path.is_absolute() {
+        normalize_path(path).display().to_string()
+    } else {
+        normalize_path(&base_dir.join(path)).display().to_string()
+    }
+}
+
+/// Lexically normalize `.` and `..` path components without requiring the path to exist on disk.
+fn normalize_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else if !out.is_absolute() {
+                    out.push(comp);
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        out
+    }
+}
+
 /// `npm:<name>@<version>` specs from a `package.json`'s `dependencies` and
 /// `devDependencies` (up to 25 entries per section, `^`/`~` prefixes stripped).
 fn read_package_json_targets(pkg_json_path: &Path) -> Vec<String> {
@@ -341,6 +650,7 @@ fn read_package_json_targets(pkg_json_path: &Path) -> Vec<String> {
     let Ok(doc) = serde_json::from_str::<Value>(&txt) else {
         return out;
     };
+    let pkg_dir = pkg_json_path.parent().unwrap_or_else(|| Path::new("."));
     for section in ["dependencies", "devDependencies"] {
         let Some(obj) = doc.get(section).and_then(Value::as_object) else {
             continue;
@@ -348,7 +658,11 @@ fn read_package_json_targets(pkg_json_path: &Path) -> Vec<String> {
         for (name, val) in obj.iter().take(MAX_PACKAGE_JSON_ENTRIES) {
             if let Some(ver) = val.as_str() {
                 let clean = ver.trim_start_matches('^').trim_start_matches('~').trim();
-                out.push(format!("npm:{name}@{clean}"));
+                if let Some(file_path) = strip_file_url_prefix(clean) {
+                    out.push(resolve_normalized_path(pkg_dir, file_path));
+                } else {
+                    out.push(format!("npm:{name}@{clean}"));
+                }
             }
         }
     }
@@ -375,9 +689,10 @@ fn read_requirements_txt_plan(req_path: &Path) -> (Vec<String>, Vec<String>) {
                 .split_whitespace()
                 .map(ToString::to_string)
                 .collect();
+            targets.extend(collect_editable_targets("pip", &tokens, base_dir));
             flags.extend(extract_staging_args("pip", &tokens, base_dir));
         } else {
-            targets.push(format!("pypi:{trimmed}"));
+            targets.push(normalize_single_target("pypi", trimmed, base_dir, base_dir));
         }
     }
 
@@ -1081,5 +1396,205 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inherits_project_npmrc_unless_explicit_userconfig_is_provided() {
+        let root = std::env::temp_dir().join(format!(
+            "antibluff-npmrc-inherit-test-{}",
+            std::process::id()
+        ));
+        let sub = root.join("subproj");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&sub).unwrap();
+        let root_npmrc = root.join(".npmrc");
+        let sub_npmrc = sub.join(".npmrc");
+        fs::write(&root_npmrc, "@corp:registry=https://npm.internal/\n").unwrap();
+        fs::write(&sub_npmrc, "@sub:registry=https://sub.internal/\n").unwrap();
+
+        // Inherits `<cwd>/.npmrc` automatically when no `--userconfig` is passed.
+        let plan = extract_install_plan("npm", &s(&["install", "@corp/ui@1.0.0"]), &root);
+        assert_eq!(plan.targets, vec!["npm:@corp/ui@1.0.0"]);
+        assert_eq!(
+            plan.staging_args,
+            vec!["--userconfig", &root_npmrc.display().to_string()]
+        );
+
+        // Explicit `--userconfig` takes precedence and suppresses automatic `.npmrc` inheritance.
+        let explicit = extract_install_plan(
+            "npm",
+            &s(&[
+                "install",
+                "--userconfig",
+                ".npmrc.override",
+                "@corp/ui@1.0.0",
+            ]),
+            &root,
+        );
+        assert_eq!(
+            explicit.staging_args,
+            vec![
+                "--userconfig",
+                &root.join(".npmrc.override").display().to_string(),
+            ]
+        );
+
+        // `--prefix` / `-C` / `--cwd` selects `<project_dir>/.npmrc`.
+        let prefixed = extract_install_plan(
+            "npm",
+            &s(&["--prefix", "subproj", "install", "@sub/pkg@2.0.0"]),
+            &root,
+        );
+        assert_eq!(
+            prefixed.staging_args,
+            vec!["--userconfig", &sub_npmrc.display().to_string()]
+        );
+
+        let yarn_cwd = extract_install_plan(
+            "yarn",
+            &s(&["--cwd", "subproj", "add", "@sub/pkg@2.0.0"]),
+            &root,
+        );
+        assert_eq!(
+            yarn_cwd.staging_args,
+            vec!["--userconfig", &sub_npmrc.display().to_string()]
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn reads_package_json_from_prefix_c_dir_and_cwd_overrides() {
+        let root =
+            std::env::temp_dir().join(format!("antibluff-prefix-cwd-test-{}", std::process::id()));
+        let target_dir = root.join("packages").join("web");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&target_dir).unwrap();
+        fs::write(
+            root.join("package.json"),
+            r#"{"dependencies": {"root-only": "^1.0.0"}}"#,
+        )
+        .unwrap();
+        fs::write(
+            target_dir.join("package.json"),
+            r#"{"dependencies": {"local-util": "file:../util", "web-dep": "^2.3.4"}}"#,
+        )
+        .unwrap();
+        let target_npmrc = target_dir.join(".npmrc");
+        fs::write(&target_npmrc, "registry=https://web.internal/\n").unwrap();
+
+        let expected_local = root.join("packages").join("util").display().to_string();
+        let expected_targets = vec![expected_local, "npm:web-dep@2.3.4".to_string()];
+
+        // npm --prefix <dir> install
+        let npm_plan =
+            extract_install_plan("npm", &s(&["--prefix", "packages/web", "install"]), &root);
+        assert_eq!(npm_plan.targets, expected_targets);
+        assert_eq!(
+            npm_plan.staging_args,
+            vec!["--userconfig", &target_npmrc.display().to_string()]
+        );
+
+        // npm install --prefix=<dir>
+        let npm_eq = extract_install_plan("npm", &s(&["install", "--prefix=packages/web"]), &root);
+        assert_eq!(npm_eq.targets, expected_targets);
+
+        // pnpm -C <dir> install
+        let pnpm_c = extract_install_plan("pnpm", &s(&["-C", "packages/web", "install"]), &root);
+        assert_eq!(pnpm_c.targets, expected_targets);
+
+        // pnpm --dir=<dir> ci
+        let pnpm_dir = extract_install_plan("pnpm", &s(&["--dir=packages/web", "ci"]), &root);
+        assert_eq!(pnpm_dir.targets, expected_targets);
+
+        // yarn --cwd <dir> (implicit install) and yarn --cwd=<dir> install
+        let yarn_bare = extract_install_plan("yarn", &s(&["--cwd", "packages/web"]), &root);
+        assert_eq!(yarn_bare.targets, expected_targets);
+
+        let yarn_install =
+            extract_install_plan("yarn", &s(&["--cwd=packages/web", "install"]), &root);
+        assert_eq!(yarn_install.targets, expected_targets);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolves_local_filesystem_and_editable_targets_without_ecosystem_prefix() {
+        let cwd = Path::new("/workspace/app");
+
+        // npm / pnpm / yarn local paths, file: URLs, and .tgz archives
+        assert_eq!(
+            extract_install_targets(
+                "npm",
+                &s(&[
+                    "install",
+                    "./pkg",
+                    "../shared-pkg",
+                    "/opt/vendor/local-lib",
+                    "dist/my-pkg-1.0.0.tgz",
+                    "file:../linked",
+                    "lodash@4.17.19",
+                ]),
+                cwd,
+            ),
+            vec![
+                "/workspace/app/pkg",
+                "/workspace/shared-pkg",
+                "/opt/vendor/local-lib",
+                "/workspace/app/dist/my-pkg-1.0.0.tgz",
+                "/workspace/linked",
+                "npm:lodash@4.17.19",
+            ]
+        );
+
+        // pip local paths, .whl/.tar.gz archives, and -e / --editable (with extras)
+        assert_eq!(
+            extract_install_targets(
+                "pip",
+                &s(&[
+                    "install",
+                    "-e",
+                    "./editable-pkg[dev]",
+                    "--editable=../sibling",
+                    "./local-dir",
+                    "/abs/wheels/demo-1.0.0-py3-none-any.whl",
+                    "dist/sdist-0.2.0.tar.gz",
+                    "requests==2.31.0",
+                ]),
+                cwd,
+            ),
+            vec![
+                "/workspace/app/editable-pkg",
+                "/workspace/sibling",
+                "/workspace/app/local-dir",
+                "/abs/wheels/demo-1.0.0-py3-none-any.whl",
+                "/workspace/app/dist/sdist-0.2.0.tar.gz",
+                "pypi:requests==2.31.0",
+            ]
+        );
+
+        // uv pip install -e . and uv add --editable ./pkg
+        assert_eq!(
+            extract_install_targets("uv", &s(&["pip", "install", "-e", "."]), cwd),
+            vec!["/workspace/app"]
+        );
+        assert_eq!(
+            extract_install_targets(
+                "uv",
+                &s(&["add", "--editable", "./local-mod", "httpx==0.27.0"]),
+                cwd,
+            ),
+            vec!["/workspace/app/local-mod", "pypi:httpx==0.27.0"]
+        );
+
+        // Remote URL archives stay prefixed as registry/URL specs rather than local paths.
+        assert_eq!(
+            extract_install_targets(
+                "pip",
+                &s(&["install", "https://example.com/pkg-1.0.0-py3-none-any.whl"]),
+                cwd,
+            ),
+            vec!["pypi:https://example.com/pkg-1.0.0-py3-none-any.whl"]
+        );
     }
 }
